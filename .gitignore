@@ -1,0 +1,7 @@
+.DS_Store
+DerivedData*/
+HiResPlayer.xcodeproj/xcuserdata/
+HiResPlayer.xcodeproj/project.xcworkspace/xcuserdata/
+
+# FFmpeg source/build tree for scripts/build-ffmpeg-dts.sh
+.build-ffmpeg/

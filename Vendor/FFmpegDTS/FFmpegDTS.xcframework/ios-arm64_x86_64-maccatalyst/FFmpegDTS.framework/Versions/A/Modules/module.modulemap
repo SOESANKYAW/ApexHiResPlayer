@@ -1,0 +1,4 @@
+framework module FFmpegDTS {
+    umbrella header "FFmpegDTS.h"
+    export *
+}
