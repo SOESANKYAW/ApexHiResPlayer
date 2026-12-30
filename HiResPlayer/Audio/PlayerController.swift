@@ -200,6 +200,11 @@ final class PlayerController {
     @ObservationIgnored private var sleepFading = false
     /// Runs while the level rises softly after Pure Sound was switched.
     @ObservationIgnored private var levelRiseTimer: Timer?
+    /// A rise was stopped where it was (quieter, never louder) and the level goes back to full only once the
+    /// engine has the change that made it end (a pause, the restart of the song, the Equalizer's pre-amp back).
+    @ObservationIgnored private var levelRiseHeld = false
+    /// The held level goes back to full right after the restart that is on its way.
+    @ObservationIgnored private var levelRiseEndsAfterRestart = false
     @ObservationIgnored private var loopEntryID: UUID?
     @ObservationIgnored private var loopTimer: Timer?
     @ObservationIgnored private var lastLoopJump = Date.distantPast
@@ -348,6 +353,8 @@ final class PlayerController {
         }
         consecutiveFailures = 0
         startCurrent(at: 0, paused: false)
+        // Another song starts at its own full level (after its start, in the engine's order).
+        endLevelRise()
     }
 
     func playDirectRemoteTrack(
@@ -375,6 +382,7 @@ final class PlayerController {
         currentIndex = 0
         consecutiveFailures = 0
         startCurrent(at: seconds, paused: paused, keepEngineRunning: keepEngineRunning, onReady: onReady)
+        endLevelRise()
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.companion.sendMacPlaybackState(from: self)
@@ -392,6 +400,7 @@ final class PlayerController {
         directRemoteStreamID = nil
         syncRemoteReceivingSession(false)
         engine.stop()
+        endLevelRise()
         currentToken = nil
         isPlaying = false
         syncBackgroundStandby(activePlaybackRunning: false)
@@ -502,6 +511,7 @@ final class PlayerController {
         isRestoredQueue = false
         if isDirectMacOutput {
             engine.pause()
+            endLevelRise()
             syncBackgroundStandby(activePlaybackRunning: false)
             syncRemoteCastingKeepAlive(true)
             currentToken = nil
@@ -608,6 +618,8 @@ final class PlayerController {
             return
         }
         engine.pause()
+        // Pause first, then the level (as the sleep timer does): nothing is heard at the new level.
+        endLevelRise()
         isPlaying = false
         syncBackgroundStandby(activePlaybackRunning: false)
         updateNowPlaying()
@@ -663,6 +675,7 @@ final class PlayerController {
             return
         }
         startCurrent(at: 0, paused: !isPlaying)
+        endLevelRise()
     }
 
     func previous() {
@@ -673,6 +686,7 @@ final class PlayerController {
         }
         self.currentIndex = currentIndex - 1
         startCurrent(at: 0, paused: !isPlaying)
+        endLevelRise()
     }
 
     func seek(to seconds: Double) {
@@ -707,6 +721,7 @@ final class PlayerController {
         guard queue.indices.contains(index) else { return }
         currentIndex = index
         startCurrent(at: 0, paused: false)
+        endLevelRise()
     }
 
     // MARK: - Queue editing
@@ -1043,6 +1058,9 @@ final class PlayerController {
     /// starts at the level it had and rises to the new one. The system volume is never touched.
     func setPureSound(_ on: Bool) {
         guard settings.pureSound != on else { return }
+        // A rise still going (switched twice within 2 s): it stops where it is. Going to full level now would be
+        // heard as a short loud moment before the Equalizer's pre-amp is back, so that waits for the engine.
+        let wasRising = holdLevelRise()
         let before = appLevelDB()
         let choiceBefore = current.map { playbackChoice(for: $0.track) }
         settings.pureSound = on
@@ -1053,7 +1071,16 @@ final class PlayerController {
         if rise > 0.5, isPlaying, !isDirectMacOutput, !status.isDoP, !sleepFading {
             startLevelRise(fromDB: -rise, after: restarts ? 0.8 : 0.1)
         }
+        let restartBefore = restartWork
         playbackSettingsChanged()
+        guard wasRising, levelRiseTimer == nil else { return }
+        if let queued = restartWork, queued !== restartBefore, !queued.isCancelled {
+            // The song restarts with the new settings: full level right after that.
+            levelRiseEndsAfterRestart = true
+        } else {
+            // The engine gets the new settings first (its queue keeps the order), then the full level.
+            endLevelRise()
+        }
     }
 
     /// What the app itself takes off or adds to the current song's level now, in dB (Equalizer pre-amp, Adaptive
@@ -1072,6 +1099,8 @@ final class PlayerController {
 
     private func startLevelRise(fromDB: Double, after wait: Double) {
         levelRiseTimer?.invalidate()
+        levelRiseHeld = false
+        levelRiseEndsAfterRestart = false
         // Never quieter than -20 dB, however much was taken off.
         let from = max(-20, fromDB)
         let start = Date()
@@ -1086,13 +1115,32 @@ final class PlayerController {
         levelRiseTimer = t
     }
 
-    /// Ends a rise at once at the full level (also when the sleep timer takes over the level).
+    /// Ends a rise at the full level (also when the sleep timer takes over the level). Call it after the engine
+    /// call that makes the rise end (pause, start of another song): the engine's queue keeps that order, so the
+    /// full level is never heard before the change.
     private func endLevelRise() {
-        guard levelRiseTimer != nil else { return }
+        guard levelRiseTimer != nil || levelRiseHeld else { return }
         levelRiseTimer?.invalidate()
         levelRiseTimer = nil
+        levelRiseHeld = false
+        levelRiseEndsAfterRestart = false
         engine.setFadeVolume(1)
     }
+
+    /// Stops a rise where it is, without changing the level. True when one was going.
+    private func holdLevelRise() -> Bool {
+        guard let timer = levelRiseTimer else { return levelRiseHeld }
+        timer.invalidate()
+        levelRiseTimer = nil
+        levelRiseHeld = true
+        return true
+    }
+
+    /// Tests: a rise is going or held.
+    var isLevelRiseActive: Bool { levelRiseTimer != nil || levelRiseHeld }
+
+    /// Tests: the audio engine, to read the order of its calls.
+    var engineForTests: PlaybackEngine { engine }
 
     /// The song needs a restart when it would now be played another way than it was started.
     static func settingsChangeNeedsRestart(started: PlaybackChoice?, now: PlaybackChoice,
@@ -1755,7 +1803,8 @@ final class PlayerController {
         if loopA != nil, current?.id != loopEntryID { clearAB() }
         guard let snap = engine.snapshot() else { return }
         if snap.token != currentToken {
-            // Gapless advance to the next track happened.
+            // Gapless advance to the next track happened. A rise of the song before ends: this one has its own level.
+            endLevelRise()
             currentToken = snap.token
             if let index = queue.firstIndex(where: { $0.id == snap.entryID }) {
                 currentIndex = index
@@ -1789,7 +1838,7 @@ final class PlayerController {
         if snap.duration > 0 { duration = snap.duration }
         var live = snap.status
         live.volumeBelowMax = AudioSessionManager.volumeBelowMax
-        live.levelRising = levelRiseTimer != nil
+        live.levelRising = levelRiseTimer != nil || levelRiseHeld
         // Polled with the rest, so switching it in Control Center shows within a quarter second.
         live.spatialAudio = AudioSessionManager.isSpatialAudioOn
         if status != live { status = live }
@@ -1988,6 +2037,7 @@ final class PlayerController {
             let play = keepPlaying ?? self.isPlaying
             let shouldResyncMultiRoom = play && self.isPlayingDirectRemote && !AudioSessionManager.isBluetoothOutput
             self.startCurrent(at: self.position, paused: !play)
+            if self.levelRiseEndsAfterRestart { self.endLevelRise() }
             if shouldResyncMultiRoom {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                     guard let self, self.isPlaying, self.isPlayingDirectRemote, !AudioSessionManager.isBluetoothOutput else { return }

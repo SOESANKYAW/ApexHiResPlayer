@@ -147,7 +147,7 @@ final class SettingsSearchTests: XCTestCase {
         XCTAssertNotNil(version)
         XCTAssertNotNil(build)
         XCTAssertEqual(AboutInfo.versionText(), "Version \(version ?? "") (\(build ?? ""))")
-        XCTAssertEqual(build, "30")
+        XCTAssertEqual(build, "32")
     }
 
     func testEveryLicenceHasItsText() {

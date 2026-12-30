@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
@@ -431,8 +432,10 @@ final class Build17Tests: XCTestCase {
 
     func testGraphicEQInUseGetsTheSafePreamp() {
         let settings = AppSettings.shared
-        let saved = (settings.eqEnabled, settings.eqMode, settings.eqBands)
-        defer { (settings.eqEnabled, settings.eqMode, settings.eqBands) = saved }
+        // Pure Sound pauses the EQ (preamp 0), and the app keeps it between runs: this test sets it itself.
+        let saved = (settings.eqEnabled, settings.eqMode, settings.eqBands, settings.pureSound)
+        defer { (settings.eqEnabled, settings.eqMode, settings.eqBands, settings.pureSound) = saved }
+        settings.pureSound = false
         settings.eqEnabled = true
         settings.eqMode = .graphic
         settings.eqBands = [0, 0, 0, 6, 6, 0, 0, 0, 0, 0]
@@ -576,8 +579,10 @@ final class Build18Tests: XCTestCase {
 
     func testChoosingAPresetTurnsTheEqualizerOn() {
         let settings = AppSettings.shared
-        let saved = (settings.eqEnabled, settings.eqMode, settings.eqBands, settings.eqPresetName)
-        defer { (settings.eqEnabled, settings.eqMode, settings.eqBands, settings.eqPresetName) = saved }
+        // Pure Sound would show the EQ as "Paused": this test sets it itself.
+        let saved = (settings.eqEnabled, settings.eqMode, settings.eqBands, settings.eqPresetName, settings.pureSound)
+        defer { (settings.eqEnabled, settings.eqMode, settings.eqBands, settings.eqPresetName, settings.pureSound) = saved }
+        settings.pureSound = false
         settings.eqMode = .graphic
         settings.eqEnabled = false
         settings.selectEQPreset(named: "Flat")
@@ -2480,6 +2485,13 @@ private final class Build22Peer: @unchecked Sendable {
 
 private struct LoopbackTimeout: Error { let what: String }
 
+private final class ConnectionCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func add() { lock.withLock { count += 1 } }
+}
+
 @MainActor
 final class Build23LoopbackTests: XCTestCase {
     private struct Receiver {
@@ -2491,12 +2503,16 @@ final class Build23LoopbackTests: XCTestCase {
 
     private var sender: CompanionSyncService!
     private var phone: PlayerController!
+    /// Build 31: the phone's identity and paired devices, in a test folder.
+    private var phoneStore: CompanionTrustStore!
     private var receivers: [Receiver] = []
     private var files: [URL] = []
     private var cleanups: [() -> Void] = []
 
     override func setUp() async throws {
-        sender = CompanionSyncService(loopback: .init(isReceiver: false, deviceName: "Test Phone", kind: .iphone))
+        phoneStore = testStore()
+        sender = CompanionSyncService(loopback: .init(isReceiver: false, deviceName: "Test Phone", kind: .iphone,
+                                                      trustStore: phoneStore))
         phone = PlayerController(settings: AppSettings.shared)
         phone.companionOverride = sender
         sender.startLoopback(player: phone)
@@ -2518,6 +2534,21 @@ final class Build23LoopbackTests: XCTestCase {
     }
 
     // MARK: Helpers
+
+    private func testStore() -> CompanionTrustStore {
+        let store = CompanionTrustStore(directory: FileManager.default.temporaryDirectory
+            .appendingPathComponent("hrc-loopback-\(UUID().uuidString)", isDirectory: true))
+        cleanups.append { store.eraseForTests() }
+        return store
+    }
+
+    /// Paired before the test, as after a pairing: each side trusts the other's identity.
+    private func pretrust(_ receiver: CompanionTrustStore, name: String, id: String?) throws {
+        let receiverKey = try receiver.identityKey().publicKey.rawRepresentation
+        let phoneKey = try phoneStore.identityKey().publicKey.rawRepresentation
+        phoneStore.trust(CompanionTrustedDevice(publicKey: receiverKey, name: name, kind: .mac, receiverID: id, pairedAt: Date()))
+        receiver.trust(CompanionTrustedDevice(publicKey: phoneKey, name: "Test Phone", kind: .iphone, receiverID: nil, pairedAt: Date()))
+    }
 
     private func waitUntil(_ seconds: Double, _ what: @autoclosure () -> String, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(seconds)
@@ -2553,19 +2584,29 @@ final class Build23LoopbackTests: XCTestCase {
     }
 
     @discardableResult
-    private func addReceiver(_ name: String, id: String?) async throws -> Receiver {
-        let proxy = LoopProxy(targetPort: sender.loopbackListenPort!)
-        try await proxy.start()
+    private func addReceiver(_ name: String, id: String?, paired: Bool = true, store: CompanionTrustStore? = nil,
+                             proxy existing: LoopProxy? = nil, waitForLink: Bool = true) async throws -> Receiver {
+        let proxy: LoopProxy
+        if let existing {
+            proxy = existing
+        } else {
+            proxy = LoopProxy(targetPort: sender.loopbackListenPort!)
+            try await proxy.start()
+        }
+        let trust = store ?? testStore()
+        if paired { try pretrust(trust, name: name, id: id) }
         let service = CompanionSyncService(loopback: .init(
             isReceiver: true, deviceName: name, kind: .mac, receiverID: id,
             senderEndpoint: .hostPort(host: "127.0.0.1", port: proxy.port!),
-            cacheFilePrefix: "\(name.replacingOccurrences(of: " ", with: "_"))-"
+            cacheFilePrefix: "\(name.replacingOccurrences(of: " ", with: "_"))-",
+            trustStore: trust
         ))
         let player = PlayerController(settings: AppSettings.shared)
         player.companionOverride = service
         service.startLoopback(player: player)
         let r = Receiver(service: service, player: player, proxy: proxy, name: name)
         receivers.append(r)
+        guard waitForLink else { return r }
         try await waitUntil(10, "\(name) connected") {
             service.isConnectedToPeer && self.sender.connectedReceivers.contains { $0.name == name }
         }
@@ -2747,9 +2788,9 @@ final class Build23LoopbackTests: XCTestCase {
         XCTAssertLessThan(gap(a, b), 0.15, "started together")
     }
 
-    // MARK: (g) Build 22 peers
+    // MARK: (g) Build 30 and older peers are refused cleanly (Build 31)
 
-    func testG1_Build22ReceiverIsRejoinedByName() async throws {
+    func testG1_OldReceiverIsHeldQuietlyAndGetsNothing() async throws {
         let a = try await addReceiver("Mac A", id: "A-1")
         let proxy = LoopProxy(targetPort: sender.loopbackListenPort!)
         try await proxy.start()
@@ -2757,77 +2798,194 @@ final class Build23LoopbackTests: XCTestCase {
         let old = Build22Peer()
         cleanups.append { old.close() }
         old.connect(port: proxy.port!)
-        try await waitUntil(10, "Build 22 Mac listed") { self.listed("Old Mac") == 1 }
+        try await waitUntil(10, "the phone says the old Mac needs the update") { self.sender.outdatedPeerNames == ["Old Mac"] }
+        XCTAssertEqual(listed("Old Mac"), 0, "not listed")
         try await streamToAll([try song("Song 1", seconds: 60)])
-        try await waitUntil(30, "A plays (the old Mac was ready too)") { self.isPlaying(a, "Song 1") }
-        let startsBefore = old.messages.filter { if case .directStreamStart = $0 { return true }; return false }.count
-        XCTAssertGreaterThanOrEqual(startsBefore, 1)
-        // Every start the old Mac got decodes the way Build 22 reads it.
-        for raw in old.rawJSONFrames where String(decoding: raw, as: UTF8.self).contains("startSynced") {
-            XCTAssertNoThrow(try JSONDecoder().decode(Build22WireMessage.self, from: raw))
-        }
-
-        proxy.cut(for: 2)
-        try await waitUntil(10, "phone remembers the old Mac by name") {
-            self.sender.reconnectingReceivers.contains { $0.name == "Old Mac" }
-        }
-        try await pause(2.5)
-        old.connect(port: proxy.port!)                         // Build 22 reconnects, same name, no ID
-        try await waitUntil(15, "old Mac rejoined") {
-            old.messages.filter { if case .directStreamStart = $0 { return true }; return false }.count > startsBefore
-        }
-        XCTAssertEqual(listed("Old Mac"), 1)
-        XCTAssertTrue(isPlaying(a, "Song 1"), "A not disturbed")
+        try await waitUntil(30, "A plays") { self.isPlaying(a, "Song 1") }
+        try await pause(1)
+        XCTAssertTrue(old.messages.isEmpty, "nothing was sent to the old app: \(old.messages)")
+        XCTAssertTrue(old.isOpen, "held open, so it doesn't reconnect again and again")
+        XCTAssertTrue(CompanionSyncService.outdatedText(name: "Old Mac", otherIsPhone: false).contains("Update it"))
     }
 
-    func testG2_Build22SenderStillStartsReceiver() async throws {
+    func testG2_NewReceiverRefusesAnOldIPhoneWithoutAReconnectStorm() async throws {
         let params = NWParameters.tcp
         params.requiredInterfaceType = .loopback
         let listener = try NWListener(using: params)
         let old = Build22Peer()
         old.actsAsReceiver = false
-        listener.newConnectionHandler = { conn in old.adopt(conn) }
+        let accepted = ConnectionCount()
+        listener.newConnectionHandler = { conn in
+            accepted.add()
+            old.adopt(conn)
+        }
         let q = DispatchQueue(label: "test.oldsender")
         listener.start(queue: q)
         cleanups.append { listener.cancel(); old.close() }
         try await waitUntil(5, "old sender listens") { listener.state == .ready && (listener.port?.rawValue ?? 0) != 0 }
 
+        let store = testStore()
         let service = CompanionSyncService(loopback: .init(
             isReceiver: true, deviceName: "Mac A", kind: .mac, receiverID: "A-1",
-            senderEndpoint: .hostPort(host: "127.0.0.1", port: listener.port!), cacheFilePrefix: "G2-"))
+            senderEndpoint: .hostPort(host: "127.0.0.1", port: listener.port!), cacheFilePrefix: "G2-", trustStore: store))
         let player = PlayerController(settings: AppSettings.shared)
         player.companionOverride = service
         service.startLoopback(player: player)
         cleanups.append { player.stopDirectRemotePlayback(); service.stopLoopback() }
-        try await waitUntil(10, "hello received (open \(old.isOpen), \(service.connectionStatusText))") {
-            old.rawJSONFrames.contains { String(decoding: $0, as: UTF8.self).contains("helloPeer") }
+        try await waitUntil(10, "the receiver's first handshake message arrived") { !old.rawJSONFrames.isEmpty }
+        XCTAssertFalse(old.rawJSONFrames.contains { String(decoding: $0, as: UTF8.self).contains("helloPeer") },
+                       "no hello in clear to an old iPhone")
+        old.send(.hello(deviceName: "Old iPhone"))           // an old iPhone answers in plain JSON
+        try await waitUntil(5, "plain message about the update") {
+            service.pairingNotice?.contains("older Apex Hi-Res Player") == true
         }
-        let hello = old.rawJSONFrames.first { String(decoding: $0, as: UTF8.self).contains("helloPeer") }!
-        XCTAssertEqual(try JSONDecoder().decode(Build22WireMessage.self, from: hello),
-                       .helloPeer(deviceName: "Mac A", kind: .mac), "Build 22 reads the new hello")
-
-        let track = try song("Old Song", seconds: 20)
-        let bytes = try Data(contentsOf: track.url)
-        let sid = UUID()
-        let offer = CompanionDirectTrackOffer(
-            streamID: sid, trackHash: "old-hash", cacheKey: "old-key-\(sid)", fileExtension: "wav",
-            fileSize: Int64(bytes.count), title: "Old Song", artist: "Test", album: "", formatName: "WAV",
-            formatDetail: "", qualityLabel: "", duration: 20, sampleRate: 44_100, bitDepth: 16, channels: 2,
-            cueStart: nil, cueEnd: nil, startPosition: 0, paused: true, waitForSyncStart: true)
-        old.send(.directStreamStart(offer))
-        var offset = 0
-        while offset < bytes.count {
-            let end = min(bytes.count, offset + 65_536)
-            old.sendFrame(CompanionWireMessage.encodeAudioChunk(streamID: sid, data: bytes.subdata(in: offset..<end)))
-            offset = end
-        }
-        old.send(.directStreamEnd(sid))
-        try await waitUntil(15, "receiver ready") { old.messages.contains(.directStreamReady(sid)) }
-        // Build 22's start: no stream ID.
-        old.sendRaw(try JSONEncoder().encode(Build22WireMessage.directControl(
-            .startSynced(position: 0, atLocalEpoch: Date().timeIntervalSince1970 + 0.5))))
-        try await waitUntil(5, "receiver plays") { player.isPlaying && player.current?.track.title == "Old Song" }
+        XCTAssertFalse(service.isConnectedToPeer)
+        try await pause(6)
+        XCTAssertEqual(accepted.value, 1, "no reconnect storm")
     }
+
+    // MARK: (p) Build 31 pairing over the loopback
+
+    func testP1_UnknownReceiverGetsNoSnapshotAndIsNotObeyed() async throws {
+        let a = try await addReceiver("Mac A", id: "A-1", paired: false, waitForLink: false)
+        try await waitUntil(10, "turned away") { a.service.pairingNotice != nil }
+        XCTAssertTrue(a.service.pairingNotice?.contains("Pair…") == true, a.service.pairingNotice ?? "")
+        XCTAssertEqual(listed("Mac A"), 0)
+        phone.play([try song("Song 1", seconds: 30)])
+        try await waitUntil(5, "phone playing") { self.phone.isPlaying }
+        try await pause(2)
+        XCTAssertNil(a.service.remoteSnapshot, "no snapshot for an unknown device")
+        XCTAssertFalse(a.service.isConnectedToPeer)
+        a.service.sendRemoteCommand(.enableDirectHiRes(true))
+        try await pause(1)
+        XCTAssertFalse(phone.isDirectMacOutput, "its commands do nothing")
+        XCTAssertNil(sender.pairingPrompt, "the iPhone is not asked by itself")
+    }
+
+    func testP2_PairWithTheSameCodeThenReconnectWithoutAQuestion() async throws {
+        let store = testStore()
+        let a = try await addReceiver("Mac A", id: "A-1", paired: false, store: store, waitForLink: false)
+        try await waitUntil(10, "turned away") { a.service.pairingNotice != nil }
+
+        // Hi-Res Connect closed on the iPhone: no pairing.
+        a.service.pair(withPhone: "loopback")
+        try await waitUntil(10, "asked to open Hi-Res Connect") {
+            a.service.pairingNotice?.hasPrefix("Open Hi-Res Connect") == true
+        }
+        XCTAssertNil(sender.pairingPrompt)
+
+        sender.setPairingWindowOpen(true)
+        a.service.pair(withPhone: "loopback")
+        try await waitUntil(10, "code on both") { a.service.pairingPrompt != nil && self.sender.pairingPrompt != nil }
+        XCTAssertEqual(a.service.pairingPrompt?.code, sender.pairingPrompt?.code, "the same code on both screens")
+        XCTAssertEqual(sender.pairingPrompt?.name, "Mac A")
+        XCTAssertEqual(a.service.pairingPrompt?.name, "Test Phone")
+        a.service.confirmPairing()
+        try await waitUntil(5, "the phone sees the other confirmation") { self.sender.pairingPrompt?.peerConfirmed == true }
+        XCTAssertFalse(a.service.isConnectedToPeer, "not before both confirmed")
+        sender.confirmPairing()
+        try await waitUntil(10, "linked") { a.service.isConnectedToPeer && self.listed("Mac A") == 1 }
+        XCTAssertEqual(sender.pairedDevices.map(\.name), ["Mac A"])
+        XCTAssertEqual(a.service.pairedDevices.map(\.name), ["Test Phone"])
+        XCTAssertNil(sender.pairingPrompt)
+        XCTAssertNil(a.service.pairingPrompt)
+
+        // The receiver app restarts: it connects again without a question.
+        sender.setPairingWindowOpen(false)
+        a.service.stopLoopback()
+        try await waitUntil(10, "gone") { self.listed("Mac A") == 0 }
+        let again = try await addReceiver("Mac A", id: "A-1", paired: false, store: store, proxy: a.proxy)
+        XCTAssertTrue(again.service.isConnectedToPeer)
+        XCTAssertNil(again.service.pairingPrompt)
+        XCTAssertNil(sender.pairingPrompt)
+    }
+
+    func testP3_DeclineLeavesNoTrust() async throws {
+        let a = try await addReceiver("Mac A", id: "A-1", paired: false, waitForLink: false)
+        try await waitUntil(10, "turned away") { a.service.pairingNotice != nil }
+        sender.setPairingWindowOpen(true)
+        a.service.pair(withPhone: "loopback")
+        try await waitUntil(10, "code on both") { a.service.pairingPrompt != nil && self.sender.pairingPrompt != nil }
+        a.service.confirmPairing()
+        sender.declinePairing()
+        try await waitUntil(5, "told") { a.service.pairingNotice?.contains("didn't pair") == true }
+        XCTAssertNil(a.service.pairingPrompt)
+        XCTAssertTrue(sender.pairedDevices.isEmpty)
+        XCTAssertTrue(a.service.pairedDevices.isEmpty)
+        try await pause(3)
+        XCTAssertFalse(a.service.isConnectedToPeer)
+        XCTAssertEqual(listed("Mac A"), 0)
+    }
+
+    func testP4_RemovingAPairedDeviceCutsTheLinkAndItStaysOut() async throws {
+        let a = try await addReceiver("Mac A", id: "A-1")
+        let b = try await addReceiver("Mac B", id: "B-1")
+        try await streamToAll([try song("Song 1", seconds: 60)])
+        try await waitUntil(25, "both play") { self.isPlaying(a, "Song 1") && self.isPlaying(b, "Song 1") }
+        let fingerprint = try XCTUnwrap(phoneStore.trustedDevices.first { $0.name == "Mac A" }?.fingerprint)
+        sender.removePairedDevice(fingerprint)
+        try await waitUntil(5, "A cut off") { self.listed("Mac A") == 0 && !a.service.isConnectedToPeer }
+        try await waitUntil(8, "A stops") { !a.player.isPlayingDirectRemote }
+        try await waitUntil(10, "A forgets the phone too, so Pair… shows again") { a.service.pairedDevices.isEmpty }
+        try await pause(5)
+        XCTAssertFalse(a.service.isConnectedToPeer, "it stays out")
+        XCTAssertEqual(listed("Mac A"), 0)
+        XCTAssertTrue(isPlaying(b, "Song 1"), "B goes on")
+    }
+
+    // MARK: (q) Build 32: a Pair… tap always ends in an answer
+
+    func testQ1_DoubleTapIsIgnoredAndConnectingEndsOnTheAnswer() async throws {
+        let a = try await addReceiver("Mac A", id: "A-1", paired: false, waitForLink: false)
+        try await waitUntil(10, "turned away") { a.service.pairingNotice != nil }
+
+        // Hi-Res Connect closed on the iPhone: "Connecting…", then the refusal ends it.
+        XCTAssertEqual(a.service.pair(withPhone: "loopback"), .started)
+        XCTAssertEqual(a.service.pairingStartPhoneID, "loopback")
+        XCTAssertEqual(a.service.pair(withPhone: "loopback"), .alreadyPairing, "a second tap changes nothing")
+        try await waitUntil(10, "refused") { a.service.pairingNotice?.hasPrefix("Open Hi-Res Connect") == true }
+        XCTAssertNil(a.service.pairingStartPhoneID, "Pair… shows again")
+
+        // Open: "Connecting…" ends when the code is shown.
+        sender.setPairingWindowOpen(true)
+        XCTAssertEqual(a.service.pair(withPhone: "loopback"), .started)
+        try await waitUntil(10, "code on both") { a.service.pairingPrompt != nil && self.sender.pairingPrompt != nil }
+        XCTAssertNil(a.service.pairingStartPhoneID)
+        XCTAssertEqual(a.service.pair(withPhone: "loopback"), .alreadyPairing, "not while the code is on screen")
+        a.service.declinePairing()
+    }
+
+    func testQ2_NoAnswerEndsConnectingWithinTheLimit() async throws {
+        // Nobody listens on this port: the connection never becomes ready.
+        let mac = CompanionSyncService(loopback: .init(
+            isReceiver: true, deviceName: "Mac Q", kind: .mac, receiverID: "Q-1",
+            senderEndpoint: .hostPort(host: "127.0.0.1", port: 9), trustStore: testStore()))
+        cleanups.append { mac.stopLoopback() }
+        XCTAssertEqual(mac.pair(withPhone: "loopback"), .started)
+        try await waitUntil(CompanionSyncService.pairingStartSeconds + 3, "connecting ended") { mac.pairingStartPhoneID == nil }
+        XCTAssertEqual(mac.pairingNotice, CompanionSyncService.pairingNoAnswerText(phoneName: "iPhone"))
+        XCTAssertNil(mac.pairingPrompt)
+        XCTAssertFalse(mac.isConnectedToPeer)
+    }
+
+    /// Loopback transfer time of one big file (the same test runs on Build 30 without encryption, to compare).
+    func testS_LoopbackTransferTime() async throws {
+        let a = try await addReceiver("Mac A", id: "A-1")
+        let track = try song("Big", seconds: 600)                 // about 106 MB
+        try await streamToAll([track])
+        let deadline = Date().addingTimeInterval(60)
+        while !a.service.isReceivingDirectStream && Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let began = Date()
+        var most = 0.0
+        while a.service.isReceivingDirectStream && most < 1 && Date() < deadline {
+            most = max(most, a.service.directTransferProgress)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let seconds = Date().timeIntervalSince(began)
+        try await waitUntil(30, "A plays Big") { self.isPlaying(a, "Big") }
+        print("LOOPBACK transfer: \(track.fileSize) bytes in \(String(format: "%.2f", seconds)) s = \(String(format: "%.0f", Double(track.fileSize) / seconds / 1e6)) MB/s")
+    }
+
 }
 
 // MARK: - Build 24
@@ -3591,5 +3749,651 @@ final class CoverFlowTests: XCTestCase {
             XCTAssertEqual(t.degrees, 0)
             XCTAssertEqual(t.shift, 0)
         }
+    }
+}
+
+// MARK: - Build 31: Hi-Res Connect pairing and encryption
+
+/// Two secure channels joined in memory. Frames wait in a queue per direction until `pump` hands them over,
+/// so a test can change, repeat, drop or reorder them on the way.
+fileprivate final class SecureWire: @unchecked Sendable {
+    enum Way { case toResponder, toInitiator }
+    private let lock = NSLock()
+    private var queues: [Way: [Data]] = [.toResponder: [], .toInitiator: []]
+    /// Every frame that went past, by direction, as sent.
+    private(set) var sent: [Way: [Data]] = [.toResponder: [], .toInitiator: []]
+
+    func push(_ frame: Data, _ way: Way) {
+        lock.withLock {
+            queues[way]!.append(frame)
+            sent[way]!.append(frame)
+        }
+    }
+
+    func take(_ way: Way) -> [Data] {
+        lock.withLock {
+            let frames = queues[way]!
+            queues[way] = []
+            return frames
+        }
+    }
+
+    func sentFrames(_ way: Way) -> [Data] { lock.withLock { sent[way]! } }
+}
+
+/// Counts completion calls from any thread.
+fileprivate final class LockedCalls: @unchecked Sendable {
+    private let lock = NSLock()
+    private var list: [Error?] = []
+    func add(_ error: Error?) { lock.withLock { list.append(error) } }
+    var count: Int { lock.withLock { list.count } }
+    var errors: [Error?] { lock.withLock { list } }
+}
+
+/// Build 32: the identity and paired-device files are owner-only.
+final class Build32KeyFileTests: XCTestCase {
+    private func permissions(_ url: URL) throws -> Int16 {
+        let value = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber
+        return try XCTUnwrap(value).int16Value & 0o777
+    }
+
+    func testNewKeyAndPairedDevicesAreOwnerOnly() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("hrc-perm-\(UUID().uuidString)", isDirectory: true)
+        let store = CompanionTrustStore(directory: folder)
+        defer { store.eraseForTests() }
+        _ = try store.identityKey()
+        store.trust(CompanionTrustedDevice(publicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+                                           name: "My iPhone", kind: .iphone, receiverID: nil, pairedAt: Date()))
+        XCTAssertEqual(try permissions(folder), 0o700)
+        XCTAssertEqual(try permissions(folder.appendingPathComponent("identity.key")), 0o600)
+        XCTAssertEqual(try permissions(folder.appendingPathComponent("trusted-devices.json")), 0o600)
+    }
+
+    /// A Build 31 key file (default permissions) is kept as it is, only made owner-only.
+    func testExistingKeyIsKeptAndMadeOwnerOnly() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("hrc-perm-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        let old = Curve25519.Signing.PrivateKey()
+        let keyFile = folder.appendingPathComponent("identity.key")
+        try old.rawRepresentation.write(to: keyFile)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: keyFile.path)
+        let store = CompanionTrustStore(directory: folder)
+        defer { store.eraseForTests() }
+        XCTAssertEqual(try store.identityKey().rawRepresentation, old.rawRepresentation, "the same key, never a new one")
+        XCTAssertEqual(try permissions(folder), 0o700)
+        XCTAssertEqual(try permissions(keyFile), 0o600)
+        XCTAssertEqual(try Data(contentsOf: keyFile), old.rawRepresentation)
+    }
+}
+
+final class Build31SecureChannelTests: XCTestCase {
+    typealias Channel = CompanionSecureChannel
+
+    fileprivate struct Ends {
+        let initiator: Channel
+        let responder: Channel
+        let wire: SecureWire
+        var iItems: [Channel.Item] = []
+        var rItems: [Channel.Item] = []
+
+        var iEvents: [Channel.Event] { iItems.compactMap { if case .event(let e) = $0 { return e }; return nil } }
+        var rEvents: [Channel.Event] { rItems.compactMap { if case .event(let e) = $0 { return e }; return nil } }
+        var rFrames: [CompanionWireFrame] { rItems.compactMap { if case .frame(let f) = $0 { return f }; return nil } }
+        var iFrames: [CompanionWireFrame] { iItems.compactMap { if case .frame(let f) = $0 { return f }; return nil } }
+
+        /// Hands every waiting frame over, both ways, until nothing is left. `change` may alter a frame on its way.
+        mutating func pump(change: ((Data, SecureWire.Way) -> Data)? = nil) {
+            var moved = true
+            while moved {
+                moved = false
+                for frame in wire.take(.toResponder) {
+                    moved = true
+                    let f = change?(frame, .toResponder) ?? frame
+                    rItems += responder.ingest(f)
+                }
+                for frame in wire.take(.toInitiator) {
+                    moved = true
+                    let f = change?(frame, .toInitiator) ?? frame
+                    iItems += initiator.ingest(f)
+                }
+            }
+        }
+    }
+
+    private func ends(mode: Channel.Mode = .reconnect,
+                      receiverKey: Curve25519.Signing.PrivateKey = .init(),
+                      phoneKey: Curve25519.Signing.PrivateKey = .init(),
+                      receiverTrusts: Bool = true, phoneTrusts: Bool = true,
+                      expectedPhoneKey: Data? = nil) -> Ends {
+        let wire = SecureWire()
+        let i = Channel(role: .initiator, mode: mode, identity: receiverKey, name: "Test Mac", kind: .mac,
+                        receiverID: "R-1", expectedPeerKey: expectedPhoneKey, isTrusted: { _ in receiverTrusts },
+                        transport: { frame, done in wire.push(frame, .toResponder); done(nil) })
+        let r = Channel(role: .responder, identity: phoneKey, name: "Test iPhone", kind: .iphone, receiverID: nil,
+                        isTrusted: { _ in phoneTrusts },
+                        transport: { frame, done in wire.push(frame, .toInitiator); done(nil) })
+        return Ends(initiator: i, responder: r, wire: wire)
+    }
+
+    private func isClosed(_ events: [Channel.Event]) -> Bool {
+        events.contains { if case .closed = $0 { return true }; return false }
+    }
+
+    private func body(_ message: CompanionWireMessage) -> Data { try! CompanionWireMessage.encodeBody(message) }
+
+    /// Runs a trusted reconnect to the end.
+    private func established() -> Ends {
+        var e = ends()
+        e.initiator.start()
+        e.pump()
+        e.responder.sendVerdict(.accepted)
+        e.pump()
+        XCTAssertTrue(e.initiator.isEstablished && e.responder.isEstablished, "set up: trusted link")
+        return e
+    }
+
+    // Both people see the same code, and the link is trusted only when both confirmed.
+    func testPairingShowsTheSameCodeOnBothAndNeedsBothConfirmations() {
+        let receiverKey = Curve25519.Signing.PrivateKey(), phoneKey = Curve25519.Signing.PrivateKey()
+        var e = ends(mode: .pair, receiverKey: receiverKey, phoneKey: phoneKey, receiverTrusts: false, phoneTrusts: false)
+        e.initiator.start()
+        e.pump()
+        guard case .peerIdentified(let receiver, let mode)? = e.rEvents.last else { return XCTFail("\(e.rEvents)") }
+        XCTAssertEqual(mode, .pair)
+        XCTAssertEqual(receiver.publicKey, receiverKey.publicKey.rawRepresentation)
+        XCTAssertEqual(receiver.name, "Test Mac")
+        XCTAssertEqual(receiver.receiverID, "R-1")
+        let phoneCode = e.responder.sendVerdict(.pairing)
+        e.pump()
+        guard case .pairingCode(let receiverCode, let phone)? = e.iEvents.last else { return XCTFail("\(e.iEvents)") }
+        XCTAssertEqual(phoneCode, receiverCode, "same 6 digits on both screens")
+        XCTAssertEqual(receiverCode.count, 6)
+        XCTAssertTrue(receiverCode.allSatisfy(\.isNumber))
+        XCTAssertEqual(phone.publicKey, phoneKey.publicKey.rawRepresentation)
+
+        // No app message either way until both confirmed.
+        XCTAssertFalse(e.initiator.sendApp(body(.hello(deviceName: "x"))))
+        XCTAssertFalse(e.responder.sendApp(body(.hello(deviceName: "x"))))
+
+        XCTAssertNil(e.initiator.confirmPairing(), "the other person has not confirmed yet")
+        XCTAssertFalse(e.initiator.isEstablished)
+        e.pump()
+        XCTAssertEqual(e.rEvents.last, .peerConfirmedPairing)
+        XCTAssertFalse(e.responder.isEstablished, "one confirmation is not enough")
+        XCTAssertEqual(e.responder.confirmPairing()?.publicKey, receiverKey.publicKey.rawRepresentation)
+        e.pump()
+        XCTAssertEqual(e.iEvents.last, .established(phone, newlyPaired: true))
+        XCTAssertTrue(e.initiator.isEstablished && e.responder.isEstablished)
+
+        XCTAssertTrue(e.initiator.sendApp(body(.hello(deviceName: "Mac"))))
+        XCTAssertTrue(e.responder.sendApp(body(.hello(deviceName: "Phone"))))
+        e.pump()
+        XCTAssertEqual(e.rFrames, [.message(.hello(deviceName: "Mac"))])
+        XCTAssertEqual(e.iFrames, [.message(.hello(deviceName: "Phone"))])
+    }
+
+    func testDeclineLeavesNothingTrustedAndCloses() {
+        var e = ends(mode: .pair, receiverTrusts: false, phoneTrusts: false)
+        e.initiator.start()
+        e.pump()
+        e.responder.sendVerdict(.pairing)
+        e.pump()
+        _ = e.initiator.confirmPairing()
+        e.responder.declinePairing()
+        e.pump()
+        XCTAssertTrue(e.iEvents.contains(.declined))
+        XCTAssertTrue(isClosed(e.iEvents))
+        XCTAssertFalse(e.initiator.isEstablished || e.responder.isEstablished)
+        XCTAssertFalse(e.iEvents.contains { if case .established = $0 { return true }; return false })
+    }
+
+    func testTrustedReconnectNeedsNoQuestion() {
+        var e = ends()
+        e.initiator.start()
+        e.pump()
+        guard case .peerIdentified(_, let mode)? = e.rEvents.last else { return XCTFail() }
+        XCTAssertEqual(mode, .reconnect)
+        XCTAssertNil(e.responder.sendVerdict(.accepted), "no code to show")
+        e.pump()
+        XCTAssertTrue(e.initiator.isEstablished && e.responder.isEstablished)
+        XCTAssertFalse((e.iEvents + e.rEvents).contains { if case .pairingCode = $0 { return true }; return false })
+        XCTAssertTrue(e.iEvents.contains { if case .established(_, false) = $0 { return true }; return false })
+        XCTAssertTrue(e.rEvents.contains { if case .established(_, false) = $0 { return true }; return false })
+    }
+
+    /// The iPhone still knows the receiver, but the receiver forgot the iPhone: no link.
+    func testReceiverThatForgotTheIPhoneDoesNotUseTheLink() {
+        var e = ends(receiverTrusts: false)
+        e.initiator.start()
+        e.pump()
+        e.responder.sendVerdict(.accepted)
+        e.pump()
+        XCTAssertTrue(isClosed(e.iEvents))
+        XCTAssertFalse(e.initiator.isEstablished)
+        XCTAssertFalse(e.responder.isEstablished, "the iPhone never gets the receiver's ready")
+        XCTAssertFalse(e.responder.sendApp(body(.hello(deviceName: "x"))))
+    }
+
+    func testUnknownReceiverIsRefusedAndNothingIsSent() {
+        var e = ends(phoneTrusts: false)
+        e.initiator.start()
+        e.pump()
+        e.responder.sendVerdict(.unknown)
+        e.pump()
+        XCTAssertTrue(e.iEvents.contains(.refused(.unknown)))
+        XCTAssertTrue(isClosed(e.iEvents))
+        XCTAssertFalse(e.responder.sendApp(body(.hello(deviceName: "x"))), "no app message to an unknown device")
+        XCTAssertFalse(e.initiator.sendApp(body(.hello(deviceName: "x"))))
+    }
+
+    /// A trusted iPhone was chosen by its fingerprint: another key answering is refused.
+    func testOtherIPhoneThanTheChosenOneIsRefused() {
+        var e = ends(expectedPhoneKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation)
+        e.initiator.start()
+        e.pump()
+        e.responder.sendVerdict(.accepted)
+        e.pump()
+        XCTAssertTrue(isClosed(e.iEvents))
+        XCTAssertFalse(e.initiator.isEstablished)
+    }
+
+    // MARK: Build 32 hardening
+
+    /// Both iPhones are paired here; the one that answers is not the one chosen: the reconnect fails.
+    func testB32_TrustedButDifferentIPhoneThanExpectedIsRefused() {
+        let chosen = Curve25519.Signing.PrivateKey(), other = Curve25519.Signing.PrivateKey()
+        let trusted: Set<Data> = [chosen.publicKey.rawRepresentation, other.publicKey.rawRepresentation]
+        let wire = SecureWire()
+        let i = Channel(role: .initiator, mode: .reconnect, identity: .init(), name: "Test Mac", kind: .mac,
+                        receiverID: "R-1", expectedPeerKey: chosen.publicKey.rawRepresentation,
+                        isTrusted: { trusted.contains($0) },
+                        transport: { frame, done in wire.push(frame, .toResponder); done(nil) })
+        let r = Channel(role: .responder, identity: other, name: "Other iPhone", kind: .iphone, receiverID: nil,
+                        isTrusted: { _ in true },
+                        transport: { frame, done in wire.push(frame, .toInitiator); done(nil) })
+        var e = Ends(initiator: i, responder: r, wire: wire)
+        e.initiator.start()
+        e.pump()
+        e.responder.sendVerdict(.accepted)
+        e.pump()
+        XCTAssertTrue(isClosed(e.iEvents), "\(e.iEvents)")
+        XCTAssertFalse(e.initiator.isEstablished)
+    }
+
+    /// The service expects the chosen iPhone's key on a reconnect, and none when pairing or without a fingerprint.
+    func testB32_ExpectedKeyOnlyForAChosenPairedIPhone() throws {
+        let store = CompanionTrustStore(directory: FileManager.default.temporaryDirectory
+            .appendingPathComponent("hrc-b32-\(UUID().uuidString)", isDirectory: true))
+        defer { store.eraseForTests() }
+        let phone = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+        let device = CompanionTrustedDevice(publicKey: phone, name: "My iPhone", kind: .iphone, receiverID: nil, pairedAt: Date())
+        store.trust(device)
+        typealias S = CompanionSyncService
+        XCTAssertEqual(S.expectedPeerKey(mode: .reconnect, fingerprint: device.fingerprint, store: store), phone)
+        XCTAssertNil(S.expectedPeerKey(mode: .pair, fingerprint: device.fingerprint, store: store), "pairing compares the code")
+        XCTAssertNil(S.expectedPeerKey(mode: .reconnect, fingerprint: nil, store: store))
+        XCTAssertNil(S.expectedPeerKey(mode: .reconnect, fingerprint: "00000000000000ff", store: store))
+    }
+
+    /// A send that can't be sealed still gets its one answer, with an error (the upload never waits forever).
+    func testB32_FailedSealCallsCompletionOnce() {
+        let e = established()
+        e.initiator.failSealingForTests = true
+        let calls = LockedCalls()
+        XCTAssertTrue(e.initiator.sendApp(body(.hello(deviceName: "x"))) { error in calls.add(error) })
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertTrue(calls.errors.first is Channel.SendProblem, "\(calls.errors)")
+        e.initiator.failSealingForTests = false
+        XCTAssertTrue(e.initiator.sendApp(body(.hello(deviceName: "y"))) { error in calls.add(error) })
+        XCTAssertEqual(calls.count, 2, "a working send answers once too")
+        XCTAssertNil(calls.errors.last ?? nil)
+    }
+
+    func testChangedCommitmentIsRefused() {
+        var e = ends()
+        e.initiator.start()
+        e.pump { frame, way in
+            // M3 (the receiver's second frame): one byte of its ephemeral key changed.
+            guard way == .toResponder, frame.count == 4 + 69, frame[frame.startIndex + 8] == 3 else { return frame }
+            var f = frame
+            f[f.startIndex + 20] ^= 0x40
+            return f
+        }
+        XCTAssertTrue(isClosed(e.rEvents), "\(e.rEvents)")
+        XCTAssertFalse(e.rEvents.contains { if case .peerIdentified = $0 { return true }; return false })
+    }
+
+    func testChangedSignatureIsRefused() {
+        var e = ends()
+        e.initiator.corruptSignatureForTests = true
+        e.initiator.start()
+        e.pump()
+        XCTAssertTrue(isClosed(e.rEvents))
+        XCTAssertFalse(e.rEvents.contains { if case .peerIdentified = $0 { return true }; return false })
+
+        var f = ends()
+        f.responder.corruptSignatureForTests = true
+        f.initiator.start()
+        f.pump()
+        f.responder.sendVerdict(.accepted)
+        f.pump()
+        XCTAssertTrue(isClosed(f.iEvents))
+        XCTAssertFalse(f.initiator.isEstablished)
+    }
+
+    func testChangedTagRepeatReorderAndOversizeAreRefused() {
+        // A changed byte.
+        var a = established()
+        a.initiator.sendApp(body(.hello(deviceName: "one")))
+        a.pump { frame, _ in
+            var f = frame
+            f[f.index(before: f.endIndex)] ^= 0x01
+            return f
+        }
+        XCTAssertTrue(isClosed(a.rEvents))
+        XCTAssertTrue(a.rFrames.isEmpty)
+
+        // The same record twice.
+        var b = established()
+        b.initiator.sendApp(body(.hello(deviceName: "one")))
+        let record = b.wire.take(.toResponder)
+        XCTAssertEqual(record.count, 1)
+        b.rItems += b.responder.ingest(record[0])
+        b.rItems += b.responder.ingest(record[0])
+        XCTAssertEqual(b.rFrames, [.message(.hello(deviceName: "one"))])
+        XCTAssertTrue(isClosed(b.rEvents), "the repeat closes the link")
+
+        // Two records in the wrong order.
+        var c = established()
+        c.initiator.sendApp(body(.hello(deviceName: "one")))
+        c.initiator.sendApp(body(.hello(deviceName: "two")))
+        let two = c.wire.take(.toResponder)
+        c.rItems += c.responder.ingest(two[1])
+        c.rItems += c.responder.ingest(two[0])
+        XCTAssertTrue(c.rFrames.isEmpty)
+        XCTAssertTrue(isClosed(c.rEvents))
+
+        // A length over the limit, once trusted and in the handshake.
+        var d = established()
+        var big = UInt32(HiResSecure.maxRecordBody + 1).bigEndian
+        d.rItems += d.responder.ingest(Data(bytes: &big, count: 4))
+        XCTAssertTrue(isClosed(d.rEvents))
+        let phone = Channel(role: .responder, identity: .init(), name: "P", kind: .iphone, receiverID: nil,
+                            isTrusted: { _ in true }, transport: { _, done in done(nil) })
+        var hs = UInt32(HiResSecure.maxHandshakeBody + 1).bigEndian
+        var start = Data(bytes: &hs, count: 4)
+        start.append(UInt8(ascii: "H"))
+        XCTAssertTrue(isClosed(phone.ingest(start).compactMap { if case .event(let e) = $0 { return e }; return nil }))
+    }
+
+    /// A device in the middle has to run a handshake of its own with each side: the two codes differ.
+    func testDeviceInTheMiddleGetsDifferentCodes() {
+        for _ in 0..<5 {
+            let attacker = Curve25519.Signing.PrivateKey()
+            var left = ends(mode: .pair, phoneKey: attacker, receiverTrusts: false, phoneTrusts: false)
+            var right = ends(mode: .pair, receiverKey: attacker, receiverTrusts: false, phoneTrusts: false)
+            left.initiator.start()
+            left.pump()
+            let attackerCodeLeft = left.responder.sendVerdict(.pairing)
+            left.pump()
+            right.initiator.start()
+            right.pump()
+            let phoneCode = right.responder.sendVerdict(.pairing)
+            right.pump()
+            guard case .pairingCode(let receiverCode, _)? = left.iEvents.last else { return XCTFail() }
+            XCTAssertEqual(attackerCodeLeft, receiverCode)
+            XCTAssertNotEqual(receiverCode, phoneCode, "the Mac and the iPhone show different codes")
+        }
+        // The code follows the handshake: the same transcript gives the same digits, another one other digits.
+        let t1 = Data(repeating: 7, count: 32), t2 = Data(repeating: 8, count: 32)
+        XCTAssertEqual(HiResSecure.pairingCode(transcript: t1), HiResSecure.pairingCode(transcript: t1))
+        XCTAssertNotEqual(HiResSecure.pairingCode(transcript: t1), HiResSecure.pairingCode(transcript: t2))
+    }
+
+    /// The 6 digits come from M1–M3 only. The identity keys are sent after M3, so if they were in the code a
+    /// device in the middle could try new keys until both screens matched. Whatever keys the two sides use,
+    /// both show the code made from the handshake that went over the wire.
+    func testPairingCodeComesFromTheHandshakeOnly() {
+        for _ in 0..<5 {
+            var e = ends(mode: .pair, receiverKey: .init(), phoneKey: .init(), receiverTrusts: false, phoneTrusts: false)
+            e.initiator.start()
+            e.pump()
+            let phoneCode = e.responder.sendVerdict(.pairing)
+            e.pump()
+            guard case .pairingCode(let receiverCode, _)? = e.iEvents.last else { return XCTFail("\(e.iEvents)") }
+            XCTAssertEqual(phoneCode, receiverCode, "one channel pair: the same code on both")
+
+            // M1 and M3 went to the iPhone, M2 to the Mac; each frame is a 4-byte length and the body.
+            let toPhone = e.wire.sentFrames(.toResponder), toMac = e.wire.sentFrames(.toInitiator)
+            let m1 = Data(toPhone[0].dropFirst(4)), m2 = Data(toMac[0].dropFirst(4)), m3 = Data(toPhone[1].dropFirst(4))
+            XCTAssertEqual([m1, m2, m3].map { $0[$0.startIndex + 4] }, [1, 2, 3], "the three handshake messages")
+            let transcript = HiResSecure.transcriptHash(m1: m1, m2: m2, m3: m3)
+            XCTAssertEqual(receiverCode, HiResSecure.pairingCode(transcript: transcript),
+                           "the code is the handshake's, whatever identity keys were used")
+        }
+    }
+
+    /// A relay that passes the handshake but swaps the receiver's identity for its own can't: the identity is
+    /// sealed with keys the relay doesn't have, and any change fails the tag.
+    func testIdentityCannotBeReadOrChangedOnTheWay() {
+        var e = ends(mode: .pair, receiverTrusts: false, phoneTrusts: false)
+        e.initiator.start()
+        e.pump()
+        let identityFrame = e.wire.sentFrames(.toResponder)[2]
+        XCTAssertNil(identityFrame.range(of: Data("Test Mac".utf8)), "the name is not sent in clear")
+        XCTAssertNil(identityFrame.range(of: Data("R-1".utf8)))
+    }
+
+    func testSendsFromManyQueuesArriveInOrder() {
+        var e = established()
+        let perQueue = 50, queues = 8
+        let sender = e.initiator
+        DispatchQueue.concurrentPerform(iterations: queues) { q in
+            for n in 0..<perQueue {
+                sender.sendApp(try! CompanionWireMessage.encodeBody(.hello(deviceName: "\(q)-\(n)")))
+            }
+        }
+        e.pump()
+        XCTAssertFalse(isClosed(e.rEvents), "every record opened with the next counter")
+        let names: [String] = e.rFrames.compactMap { if case .message(.hello(let n)) = $0 { return n }; return nil }
+        XCTAssertEqual(names.count, perQueue * queues)
+        for q in 0..<queues {
+            XCTAssertEqual(names.filter { $0.hasPrefix("\(q)-") }, (0..<perQueue).map { "\(q)-\($0)" }, "queue \(q) in order")
+        }
+    }
+
+    func testAudioChunksGoThroughSealed() {
+        var e = established()
+        let id = UUID()
+        let chunk = Data((0..<262_144).map { UInt8($0 & 0xFF) })
+        XCTAssertTrue(e.responder.sendApp(CompanionWireMessage.audioChunkBody(streamID: id, data: chunk)))
+        let sent = e.wire.sentFrames(.toInitiator).last!
+        XCTAssertNil(sent.range(of: chunk.prefix(64)), "audio is not sent in clear")
+        e.pump()
+        XCTAssertEqual(e.iFrames, [.audioChunk(streamID: id, data: chunk)])
+    }
+
+    /// An app from Build 30 or before speaks plain JSON first: it is noticed, and nothing is sent to it.
+    func testOldPlainPeerIsNoticedAndGetsNothing() {
+        let toOld = SecureWire()
+        let phone = Channel(role: .responder, identity: .init(), name: "P", kind: .iphone, receiverID: nil,
+                            isTrusted: { _ in true }, transport: { frame, done in toOld.push(frame, .toInitiator); done(nil) })
+        let hello = try! CompanionWireMessage.encodeFrame(.helloPeer(deviceName: "Old Mac", kind: .mac))
+        let events = phone.ingest(hello).compactMap { if case .event(let e) = $0 { return e }; return nil }
+        XCTAssertEqual(events, [.oldPeer(name: "Old Mac")])
+        XCTAssertTrue(phone.isOldPeer)
+        XCTAssertTrue(toOld.sentFrames(.toInitiator).isEmpty)
+        XCTAssertFalse(phone.sendApp(body(.hello(deviceName: "x"))))
+        XCTAssertTrue(phone.ingest(hello).isEmpty, "held quietly")
+
+        let receiver = Channel(role: .initiator, identity: .init(), name: "M", kind: .mac, receiverID: "R",
+                               isTrusted: { _ in true }, transport: { _, done in done(nil) })
+        receiver.start()
+        let snapshot = try! CompanionWireMessage.encodeFrame(.hello(deviceName: "Old iPhone"))
+        let rEvents = receiver.ingest(snapshot).compactMap { if case .event(let e) = $0 { return e }; return nil }
+        XCTAssertEqual(rEvents.first, .oldPeer(name: "Old iPhone"))
+        XCTAssertTrue(isClosed(rEvents))
+    }
+
+    /// 256 KB audio chunks through seal and open.
+    func testSealAndOpenSpeedFor256KBChunks() {
+        var e = established()
+        let chunk = Data(count: 262_144), id = UUID(), count = 64
+        let began = Date()
+        for _ in 0..<count {
+            e.responder.sendApp(CompanionWireMessage.audioChunkBody(streamID: id, data: chunk))
+        }
+        e.pump()
+        let seconds = Date().timeIntervalSince(began)
+        XCTAssertEqual(e.iFrames.count, count)
+        let mbps = Double(count) * 0.262_144 / seconds
+        print("Build31 seal+open: \(count) x 256 KB in \(String(format: "%.3f", seconds)) s = \(String(format: "%.0f", mbps)) MB/s")
+        XCTAssertGreaterThan(mbps, 20, "far above the 1.5–20 MB/s a hi-res file needs")
+    }
+}
+
+final class Build31PairingPolicyTests: XCTestCase {
+    typealias S = CompanionSyncService
+
+    func testIPhoneAnswers() {
+        XCTAssertEqual(S.phoneVerdict(mode: .reconnect, trusted: true, windowOpen: false, otherPairing: false), .accepted)
+        XCTAssertEqual(S.phoneVerdict(mode: .reconnect, trusted: false, windowOpen: true, otherPairing: false), .unknown,
+                       "an unknown device never pairs by itself")
+        XCTAssertEqual(S.phoneVerdict(mode: .pair, trusted: false, windowOpen: false, otherPairing: false), .notOpen,
+                       "only while Hi-Res Connect is open on the iPhone")
+        XCTAssertEqual(S.phoneVerdict(mode: .pair, trusted: false, windowOpen: true, otherPairing: true), .busy,
+                       "one pairing at a time")
+        XCTAssertEqual(S.phoneVerdict(mode: .pair, trusted: true, windowOpen: true, otherPairing: false), .pairing)
+    }
+
+    func testTrustedIPhoneIsChosenEvenWhenAnUnknownOneSortsFirst() {
+        let unknown = CompanionNearbyPhone(id: "a", name: "A iPhone", fingerprint: "00000000000000aa", isOutdated: false, isPaired: false)
+        let old = CompanionNearbyPhone(id: "b", name: "B iPhone", fingerprint: nil, isOutdated: true, isPaired: false)
+        let mine = CompanionNearbyPhone(id: "c", name: "C iPhone", fingerprint: "00000000000000cc", isOutdated: false, isPaired: true)
+        XCTAssertEqual(S.autoConnectChoice([unknown, old, mine], refused: []), mine)
+        XCTAssertNil(S.autoConnectChoice([unknown, old], refused: []), "never an unknown iPhone by itself")
+        XCTAssertNil(S.autoConnectChoice([mine], refused: ["00000000000000cc"]), "not again after it turned us away")
+        XCTAssertEqual(S.receiverStatusText(phones: [unknown], refused: [], pairingWith: nil, connectedTo: nil),
+                       "A iPhone found. Tap Pair… to connect.")
+    }
+
+    // MARK: Build 32: the receiver's status line comes from one function
+
+    func testB32_ReceiverStatusText() {
+        let a = CompanionNearbyPhone(id: "a", name: "A iPhone", fingerprint: "00000000000000aa", isOutdated: false, isPaired: false)
+        let b = CompanionNearbyPhone(id: "b", name: "B iPhone", fingerprint: "00000000000000bb", isOutdated: false, isPaired: false)
+        let old = CompanionNearbyPhone(id: "o", name: "Old iPhone", fingerprint: nil, isOutdated: true, isPaired: false)
+        let mine = CompanionNearbyPhone(id: "m", name: "My iPhone", fingerprint: "00000000000000cc", isOutdated: false, isPaired: true)
+        func text(_ phones: [CompanionNearbyPhone], refused: Set<String> = [], pairing: String? = nil,
+                  connected: String? = nil, fallback: String? = nil) -> String {
+            S.receiverStatusText(phones: phones, refused: refused, pairingWith: pairing, connectedTo: connected, fallback: fallback)
+        }
+        XCTAssertEqual(text([]), "Searching for iPhone on Wi-Fi…")
+        XCTAssertEqual(text([], fallback: "Waiting for Local Network…"), "Waiting for Local Network…",
+                       "with nothing in view, the caller's own step is said")
+        XCTAssertEqual(text([a]), "A iPhone found. Tap Pair… to connect.")
+        XCTAssertEqual(text([a, b]), "iPhones found. Tap Pair… next to yours.")
+        XCTAssertEqual(text([old]), "Old iPhone needs the latest Apex Hi-Res Player.")
+        XCTAssertEqual(text([old, old]), "The iPhones nearby need the latest Apex Hi-Res Player.")
+        XCTAssertEqual(text([old, a]), "A iPhone found. Tap Pair… to connect.", "the one that can pair is named")
+        XCTAssertEqual(text([a, mine]), "Connecting to My iPhone…", "a paired iPhone in view: it connects by itself")
+        XCTAssertEqual(text([mine], fallback: "Reconnecting to My iPhone…"), "Reconnecting to My iPhone…")
+        XCTAssertEqual(text([mine], refused: ["00000000000000cc"]), "No paired iPhone found")
+        XCTAssertEqual(text([a], pairing: "A iPhone"), "Pairing with A iPhone…")
+        XCTAssertEqual(text([a], connected: "A iPhone"), "Connected to A iPhone")
+        for misleading in ["Searching for iPhone on Wi-Fi…", "Reconnecting to iPhone…", "Reconnecting local network…"] {
+            XCTAssertEqual(text([a], fallback: misleading), "A iPhone found. Tap Pair… to connect.",
+                           "never \(misleading) while an unpaired iPhone is in view and no paired one is")
+        }
+    }
+
+    func testB32_IPhoneHeaderIsReadyNotSearching() {
+        let none = S.phoneIdleHeader(pairedCount: 0, status: S.phoneReadyText)
+        XCTAssertEqual(none.title, "Ready to Connect")
+        XCTAssertEqual(none.subtitle, "On the Mac or iPad, open Hi-Res Connect and tap Pair…")
+        let paired = S.phoneIdleHeader(pairedCount: 2, status: S.phoneReadyText)
+        XCTAssertEqual(paired.title, "Ready to Connect")
+        XCTAssertTrue(paired.subtitle.hasPrefix("Waiting for your paired Mac or iPad"), paired.subtitle)
+        XCTAssertEqual(S.phoneIdleHeader(pairedCount: 0, status: "Waiting for Local Network…").subtitle,
+                       "Waiting for Local Network…", "a problem the status reports is kept")
+    }
+
+    @MainActor
+    func testB32_PairTapWithoutAnAddressSaysSo() {
+        let store = CompanionTrustStore(directory: FileManager.default.temporaryDirectory
+            .appendingPathComponent("hrc-b32-\(UUID().uuidString)", isDirectory: true))
+        defer { store.eraseForTests() }
+        let mac = S(loopback: .init(isReceiver: true, deviceName: "Mac Z", kind: .mac, receiverID: "Z-1",
+                                    senderEndpoint: nil, trustStore: store))
+        XCTAssertEqual(mac.pair(withPhone: "gone"), .notFound)
+        XCTAssertNil(mac.pairingStartPhoneID, "no \"Connecting…\" for nothing")
+        XCTAssertEqual(mac.pairingNotice, S.pairingNotFoundText(phoneName: "The iPhone"))
+    }
+
+    func testBonjourRecordTellsTheFingerprintAndOldApps() {
+        let new = S.phoneInfo(name: "Phone", txt: ["hrc": "1", "fp": "0123456789ABCDEF"])
+        XCTAssertEqual(new.fingerprint, "0123456789abcdef")
+        XCTAssertFalse(new.outdated)
+        XCTAssertTrue(S.phoneInfo(name: "Phone", txt: nil).outdated, "Build 30 has no TXT record")
+        XCTAssertNil(S.phoneInfo(name: "Phone", txt: ["hrc": "1", "fp": "xyz"]).fingerprint)
+        XCTAssertNil(S.phoneInfo(name: "Phone", txt: ["hrc": "1", "fp": "0123456789abcdef00"]).fingerprint)
+    }
+
+    func testOfferedFileLimits() {
+        let gb: Int64 = 1 << 30
+        XCTAssertNil(S.incomingOfferRefusal(fileExtension: "flac", fileSize: 30_000_000, freeBytes: 10 * gb))
+        XCTAssertNil(S.incomingOfferRefusal(fileExtension: "DSF", fileSize: 30_000_000, freeBytes: nil))
+        XCTAssertEqual(S.incomingOfferRefusal(fileExtension: "exe", fileSize: 10, freeBytes: 10 * gb), "type")
+        XCTAssertEqual(S.incomingOfferRefusal(fileExtension: "flac/../x", fileSize: 10, freeBytes: 10 * gb), "type")
+        XCTAssertEqual(S.incomingOfferRefusal(fileExtension: "fla.c", fileSize: 10, freeBytes: 10 * gb), "type")
+        XCTAssertEqual(S.incomingOfferRefusal(fileExtension: "", fileSize: 10, freeBytes: 10 * gb), "type")
+        XCTAssertEqual(S.incomingOfferRefusal(fileExtension: "flac", fileSize: 0, freeBytes: 10 * gb), "size")
+        XCTAssertEqual(S.incomingOfferRefusal(fileExtension: "flac", fileSize: -5, freeBytes: 10 * gb), "size")
+        XCTAssertEqual(S.incomingOfferRefusal(fileExtension: "flac", fileSize: gb, freeBytes: gb + 100), "space",
+                       "the margin stays free")
+        XCTAssertNil(S.incomingOfferRefusal(fileExtension: "flac", fileSize: gb, freeBytes: gb + S.receiveFreeSpaceMarginBytes))
+    }
+
+    func testTrustStoreKeepsItsKeyIsPrivateAndSurvivesASettingsReset() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("hrc-store-\(UUID().uuidString)")
+        let store = CompanionTrustStore(directory: folder)
+        defer { store.eraseForTests() }
+        let key = try store.identityKey().publicKey.rawRepresentation
+        let other = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+        store.trust(CompanionTrustedDevice(publicKey: other, name: "Mac", kind: .mac, receiverID: "R", pairedAt: Date()))
+        XCTAssertTrue(store.isTrusted(other))
+
+        let again = CompanionTrustStore(directory: folder)
+        XCTAssertEqual(try again.identityKey().publicKey.rawRepresentation, key, "the same identity after a restart")
+        XCTAssertEqual(again.trustedDevices.map(\.name), ["Mac"])
+        XCTAssertEqual(again.fingerprint?.count, 16)
+
+        let values = try folder.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(values.isExcludedFromBackup, true)
+        let fileValues = try folder.appendingPathComponent("identity.key").resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(fileValues.isExcludedFromBackup, true)
+
+        // Reset to Recommended Defaults leaves pairings alone (they are not settings).
+        let s = AppSettings.shared
+        let saved = s.backupValues()
+        let profileID = s.eqProfileID, overrides = s.transmitterOverrides
+        s.resetToRecommendedDefaults()
+        s.apply(backup: saved)
+        s.eqProfileID = profileID
+        s.transmitterOverrides = overrides
+        XCTAssertTrue(CompanionTrustStore(directory: folder).isTrusted(other))
+        XCTAssertNil(saved.keys.first { $0.lowercased().contains("pair") || $0.lowercased().contains("trust") },
+                     "nothing of the pairing is in a settings backup")
+
+        again.remove(fingerprint: HiResSecure.fingerprint(of: other))
+        XCTAssertFalse(CompanionTrustStore(directory: folder).isTrusted(other))
+    }
+
+    func testRefusalTextsArePlain() {
+        XCTAssertTrue(S.refusalText(.unknown, phoneName: "Test iPhone").contains("Pair…"))
+        XCTAssertTrue(S.refusalText(.notOpen, phoneName: "Test iPhone").hasPrefix("Open Hi-Res Connect"))
+        XCTAssertTrue(S.outdatedText(name: "Old Mac", otherIsPhone: false).contains("older Apex Hi-Res Player"))
     }
 }

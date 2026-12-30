@@ -1,6 +1,6 @@
 # Apex Hi-Res Player: an offline hi-res music player for iPhone, iPad and Mac
 
-A native SwiftUI app with an Apple Music-style look. It plays FLAC, ALAC, WAV (including DTS CD rips: DTS / DTS-ES inside WAV), AIFF, MP3, AAC, APE, WavPack, Opus, Vorbis, DSF and DFF, entirely offline. Current version: **3.0 (build 30)**.
+A native SwiftUI app with an Apple Music-style look. It plays FLAC, ALAC, WAV (including DTS CD rips: DTS / DTS-ES inside WAV), AIFF, MP3, AAC, APE, WavPack, Opus, Vorbis, DSF and DFF, entirely offline. Current version: **3.0 (build 32)**.
 
 This is a hobby project, shared as source code. There is no ready-made app to download: you build it yourself in Xcode with a free Apple ID (steps below). You need a Mac with Xcode, an iPhone or iPad with iOS 18 or later, or a Mac with macOS 15 or later, and your own music files. No music is included.
 
@@ -26,7 +26,7 @@ This is a hobby project, shared as source code. There is no ready-made app to do
 | Bluetooth transmitters (LDAC) | A USB-C transmitter such as FiiO BT11 or Questyle QCC Dongle Pro is recognised by name (or by a switch in Settings). It gets the file's own rate, never DoP or upsampling, and the signal path says the Bluetooth codec after it is lossy. |
 | Wireless headroom | On Bluetooth headphones and transmitters only, tracks that would peak above -1 dBFS are lowered to -1 dBFS before the lossy codec, following Apple's advice of at least 1 dB headroom for its AAC encoder. Works with ReplayGain, so the two don't stack. |
 | Free Apple ID reminder | Settings shows **App Works Until** (free Apple ID installs stop opening after 7 days), and Library warns 2 days before. |
-| Wi-Fi Transfer | **Library > + > Wi-Fi Transfer** (or Settings) shows an address and a 4-digit code. Open the address in a browser on a Mac or PC on the same Wi-Fi, type the code, and drop music files or whole folders; folders keep their structure and files already on the iPhone are skipped. Runs only while that screen is open, and keeps the screen awake. |
+| Wi-Fi Transfer | **Library > + > Wi-Fi Transfer** (or Settings) shows an address and a 4-digit code. Open the address in a browser on a Mac or PC on the same Wi-Fi, type the code, and drop music files or whole folders; folders keep their structure and files already on the iPhone are skipped. Runs only while that screen is open, and keeps the screen awake. After 3 wrong codes in a row each answer takes at least 2 seconds, and after 10 a new code is shown. |
 | Library | Favourites, Albums, Artists, Songs (Songs and Artists get an A–Z strip on the right when the list is long), Genres, a Hi-Res & DSD list, and real folder browsing (any folder can be saved as a playlist). **Track Details** in every song menu shows the file's format, tags, ReplayGain values and play count. Cover art comes from tags or from cover.jpg / folder.jpg. **Find Cover** in a song menu searches MusicBrainz and the Cover Art Archive (only the search words are sent). Good answers are kept on the device for 30 days, so the same words give the same covers; when MusicBrainz is busy the app tries again by itself and says which results are missing, with **Try Again**. The singer is looked up first: when the words (or the song's artist tag, or their first or last words, if the results agree) are exactly a singer's name, in any spelling MusicBrainz knows ("ဝိုင်းစုခိုင်သိန်း" or "Wyne Su Khine Thein"), **Albums by** that singer come first and the album and song search follows under **Other results**. Only a singer's name shows the singer's albums at once, with **Show Other Results** for the rest. With no singer of exactly that name the app says so. **Search the Web** opens an image search (DuckDuckGo) in your browser; copy a picture there and use **Paste Picture** (iPhone, iPad and Mac). **Your Covers** reuses a cover you already added, offline, and your last 5 searches are one tap away. |
 | Import | Files app (On My iPhone, iCloud Drive, Google Drive, Dropbox, OneDrive, USB drives, network shares), whole folders, "Open in…", or drag and drop from Finder on your Mac. |
 | Lock screen | Now Playing info, artwork, play/pause/next/previous, scrubbing. Keeps playing in the background. |
@@ -34,6 +34,7 @@ This is a hobby project, shared as source code. There is no ready-made app to do
 | Bit-perfect test (build 24) | `BitPerfectNullTests` plays known samples through the app's own decoder and audio graph (16/44.1, 24/48, 24/96, 24/192 as WAV and FLAC, two songs in a row, DSD64 over DoP) and compares every sample. EQ, gain, volume 0.99 or one changed 24-bit step must be caught. It covers the app up to its output, not macOS or the DAC. |
 | Back Up & Restore (build 24) | Settings. One `.hiresbackup` file with playlists, favourites, play counts, covers, pasted and picked lyrics, EQ profiles and settings (no music). Works between iPhone, iPad and Mac. Restoring adds, never deletes, keeps the newer cover or lyrics, and can be undone. |
 | Hi-Res Connect drops (build 23) | When the Wi-Fi link between the iPhone and a Mac or iPad drops, the Mac or iPad plays the song on to its end while it reconnects, and the iPhone puts it back into the group at the live position (no new upload when it still has the file). The iPhone shows **"MacBook is reconnecting…"** (tap to leave it out); the Mac shows **Reconnecting to iPhone…**. A device that was removed, switched to its own music, or after Stop is never put back. A Mac playing as a receiver doesn't idle-sleep (closing the lid still sleeps it). When macOS or iPadOS blocks the local network for the app, it says so with a button to the Local Network setting, and rejoins by itself when access is back. |
+| Hi-Res Connect pairing (build 31, 32) | The iPhone and each Mac or iPad pair once with a 6-digit code shown on both screens, then connect by themselves over an encrypted link. See **Hi-Res Connect and your privacy** below. |
 | Pure Sound (build 30) | One switch, first in Settings and on the Signal Path screen. It pauses the Equalizer, loudness changes and upsampling. Your own settings come back when you turn it off. |
 | Signal path screen | Tap the quality pill under the scrubber in Now Playing to see exactly what reaches the DAC and whether it is bit-perfect. |
 
@@ -93,7 +94,20 @@ Optional: in **Window > Devices and Simulators**, tick **Connect via network** f
 
 ## Hi-Res Connect and your privacy
 
-Hi-Res Connect sends music from your iPhone to a Mac or iPad on the same Wi-Fi. **There is no pairing code and no encryption yet.** A Mac running this app connects by itself to an iPhone running it on the same network, even if it belongs to someone else. That Mac can then see the song that is playing and can control playback. Use it only on a network you trust, such as your home Wi-Fi.
+Hi-Res Connect sends music from your iPhone to a Mac or iPad on the same Wi-Fi. Each Mac or iPad has to be paired with the iPhone once:
+
+1. Open **Hi-Res Connect** on the iPhone.
+2. On the Mac or iPad, tap **Pair…** next to the iPhone.
+3. Both screens show a 6-digit code. Check that the two codes are the same.
+4. If they match, tap **Pair** on both devices.
+
+After that, the two devices connect by themselves, and everything between them is encrypted. A device that is not paired gets nothing and can't control the app. To end a pairing, go to **Options > Paired Devices > Remove**.
+
+A paired device can control playback and receives the file of the song that is playing. Pair only your own devices, or devices of people you trust.
+
+Build 30 and older can't connect to build 31 or later, so update the app on all your devices together.
+
+To be honest about it: the pairing and encryption are the app's own protocol, built on Apple's CryptoKit. It has not been reviewed by a security expert.
 
 Everything else stays on your devices. The app only goes online for the features you use: lyrics (LRCLIB), covers (MusicBrainz and the Cover Art Archive), and image search in your browser (DuckDuckGo).
 

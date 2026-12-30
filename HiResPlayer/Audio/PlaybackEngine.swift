@@ -155,6 +155,8 @@ final class PlaybackEngine {
     private var graphRate: Double = 0
     /// Sleep-timer fade level (1 = untouched). Never applied to DoP.
     private var fadeVolume: Float = 1
+    /// Tests: when set, the calls the audio queue ran, in its order ("pause", "processing", "start", "fade 1.00").
+    private var callLog: [String]?
 
     // Only touched on `queue`.
     private var eq: AVAudioUnitEQ?
@@ -239,6 +241,7 @@ final class PlaybackEngine {
         onReady: (@Sendable () -> Void)? = nil
     ) {
         queue.async { [self] in
+            logCall("start")
             retryWork?.cancel()
             retryWork = nil
             startRequestID += 1
@@ -536,6 +539,7 @@ final class PlaybackEngine {
 
     func pause() {
         queue.async { [self] in
+            logCall("pause")
             retryWork?.cancel()
             retryWork = nil
             startRequestID += 1
@@ -653,6 +657,7 @@ final class PlaybackEngine {
         queue.async { [self] in
             // Route changes resend the same settings: don't touch the EQ unit for nothing.
             guard settings != processing else { return }
+            logCall("processing")
             processing = settings
             applyEQ()
             applyLoudnessEQ()
@@ -676,9 +681,23 @@ final class PlaybackEngine {
     /// because that would turn it into noise.
     func setFadeVolume(_ volume: Float) {
         queue.async { [self] in
+            logCall(String(format: "fade %.2f", volume))
             lock.withLock { fadeVolume = volume }
             if !graphIsDoP { engine?.mainMixerNode.outputVolume = volume }
         }
+    }
+
+    /// Tests: start (or stop and clear) the log of the calls the audio queue runs.
+    func setCallLogging(_ on: Bool) { queue.sync { callLog = on ? [] : nil } }
+
+    /// Tests: the calls run so far, after everything already sent to the audio queue.
+    func loggedCalls() -> [String] { queue.sync { callLog ?? [] } }
+
+    /// Tests: the level the sleep timer and Pure Sound rise left (1 = untouched).
+    var currentFadeVolume: Float { queue.sync { lock.withLock { fadeVolume } } }
+
+    private func logCall(_ name: String) {
+        if callLog != nil { callLog?.append(name) }
     }
 
     /// Current position, polled by the UI a few times per second.

@@ -15,12 +15,14 @@ struct HiResSyncSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    pairingCards(companion: companion)
                     if CompanionSyncService.isReceiverDevice {
                         receiverContent(companion: companion)
                     } else {
                         phoneContent(companion: companion)
                     }
                     optionsCard
+                    pairedDevicesCard(companion: companion)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
@@ -36,7 +38,7 @@ struct HiResSyncSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        companion.reconnectNow()
+                        companion.reconnectFromUser()
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .frame(minWidth: 44, minHeight: 44)
@@ -51,6 +53,9 @@ struct HiResSyncSheet: View {
                 }
             }
         }
+        // iPhone: a new Mac or iPad may ask to pair only while this sheet is open.
+        .onAppear { companion.setPairingWindowOpen(true) }
+        .onDisappear { companion.setPairingWindowOpen(false) }
         .onChange(of: settings.multiRoomSyncOffsetMs) { oldVal, newVal in
             player.applyLiveSyncOffsetChange(from: oldVal, to: newVal)
         }
@@ -138,6 +143,14 @@ struct HiResSyncSheet: View {
             return "iphone"
         }()
 
+        // Build 32: nothing connected and nothing coming back is "Ready to Connect", never endless searching.
+        let idleHeader: (title: String, subtitle: String)? = {
+            guard !isMultiSynced, !player.isDirectMacOutput, companion.connectedReceivers.isEmpty,
+                  companion.reconnectingReceivers.isEmpty else { return nil }
+            return CompanionSyncService.phoneIdleHeader(pairedCount: companion.pairedDevices.count,
+                                                        status: companion.connectionStatusText)
+        }()
+
         let headerTitle: String = {
             if isMultiSynced {
                 return "Hi-Res Sync · \(activeCount) Devices"
@@ -148,6 +161,7 @@ struct HiResSyncSheet: View {
             if !companion.connectedReceivers.isEmpty {
                 return "Playing on iPhone"
             }
+            if let idleHeader { return idleHeader.title }
             return "Searching on Wi-Fi"
         }()
 
@@ -176,7 +190,7 @@ struct HiResSyncSheet: View {
                             .lineLimit(2)
                     }
                     if !companion.isTransferringToMac {
-                        Text(companion.connectionStatusText)
+                        Text(idleHeader?.subtitle ?? companion.connectionStatusText)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -389,7 +403,7 @@ struct HiResSyncSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button {
-                companion.reconnectNow()
+                companion.reconnectFromUser()
             } label: {
                 Label("Restart Hi-Res Connect", systemImage: "arrow.clockwise")
                     .font(.subheadline.weight(.semibold))
@@ -459,7 +473,14 @@ struct HiResSyncSheet: View {
         let isDirectHere = player.isPlayingDirectRemote || companion.isReceivingDirectStream
         let isMultiSynced = snapshot?.isMultiRoom == true
 
-        receiverConnectionCard(companion: companion, snapshot: snapshot)
+        // Build 32: while nothing is connected, the iPhones to pair come first, Pair… right at the top.
+        if companion.isConnectedToPeer {
+            receiverConnectionCard(companion: companion, snapshot: snapshot)
+            nearbyPhonesCard(companion: companion)
+        } else {
+            nearbyPhonesCard(companion: companion)
+            receiverConnectionCard(companion: companion, snapshot: snapshot)
+        }
 
         if companion.isConnectedToPeer, snapshot != nil, !companion.isReceivingDirectStream {
             if !isDirectHere && snapshot?.isDirectHiResStream == true {
@@ -497,7 +518,7 @@ struct HiResSyncSheet: View {
         MultiRoomSyncControlCard()
 
         Button {
-            companion.reconnectNow()
+            companion.reconnectFromUser()
         } label: {
             Label("Reconnect to iPhone", systemImage: "arrow.clockwise")
                 .font(.subheadline.weight(.semibold))
@@ -518,7 +539,7 @@ struct HiResSyncSheet: View {
                     .frame(width: 10, height: 10)
                 Text(companion.connectionStatusText)
                     .font(.headline)
-                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 Image(systemName: deviceIcon)
                     .font(.title3)
@@ -602,6 +623,244 @@ struct HiResSyncSheet: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(cardBackground)
+    }
+
+    // MARK: - Build 31: Pairing
+
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    /// Side by side normally, stacked at the largest text sizes.
+    private var buttonRow: AnyLayout {
+        typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))
+    }
+
+    @ViewBuilder
+    private func pairingCards(companion: CompanionSyncService) -> some View {
+        if let prompt = companion.pairingPrompt {
+            pairingPromptCard(prompt: prompt, companion: companion)
+        }
+        if let notice = companion.pairingNotice {
+            Text(notice)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(cardBackground)
+        }
+        ForEach(companion.outdatedPeerNames, id: \.self) { name in
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "arrow.down.app")
+                    .font(.title3)
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                Text(CompanionSyncService.outdatedText(name: name, otherIsPhone: CompanionSyncService.isReceiverDevice))
+                    .font(.subheadline)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(cardBackground)
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private func pairingPromptCard(prompt: CompanionPairingPrompt, companion: CompanionSyncService) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: prompt.symbolName)
+                    .font(.title2)
+                    .foregroundStyle(Theme.accent)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Pair with \(prompt.name)?")
+                        .font(.headline)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Check that \(prompt.name) shows the same code, then tap Pair on both devices.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Text(prompt.spacedCode)
+                .font(.system(.largeTitle, design: .monospaced).weight(.semibold))
+                .monospacedDigit()
+                .minimumScaleFactor(0.5)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .accessibilityLabel("Pairing code \(prompt.spokenCode)")
+            if prompt.localConfirmed {
+                Label("Waiting for \(prompt.name)…", systemImage: "hourglass")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if prompt.peerConfirmed {
+                Label("\(prompt.name) has tapped Pair.", systemImage: "checkmark.circle")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            buttonRow {
+                Button(role: .cancel) {
+                    companion.declinePairing()
+                } label: {
+                    Text("Don't Pair")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                Button {
+                    companion.confirmPairing()
+                } label: {
+                    Text("Pair")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.accent)
+                .disabled(prompt.localConfirmed)
+                .accessibilityHint("Only if \(prompt.name) shows the same code")
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBackground)
+    }
+
+    /// Mac / iPad: iPhones on the Wi-Fi that this device doesn't know yet.
+    @ViewBuilder
+    private func nearbyPhonesCard(companion: CompanionSyncService) -> some View {
+        let phones = companion.nearbyPhones.filter { !$0.isPaired }
+        if !phones.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(companion.isConnectedToPeer ? "Other iPhones Nearby" : "iPhones Nearby")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                    .padding(.horizontal, 4)
+                VStack(spacing: 0) {
+                    ForEach(Array(phones.enumerated()), id: \.element.id) { index, phone in
+                        if index > 0 { Divider().padding(.leading, 16) }
+                        buttonRow {
+                            HStack(spacing: 12) {
+                                Image(systemName: "iphone")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(phone.name)
+                                        .font(.body)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text(phone.isOutdated ? "Needs the latest Apex Hi-Res Player" : "Not paired")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .accessibilityElement(children: .combine)
+                            if !phone.isOutdated {
+                                pairButton(phone: phone, companion: companion)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                    }
+                }
+                .background(cardBackground)
+            }
+        }
+    }
+
+    /// Build 32: Pair… answers the tap at once: "Connecting…" until the code, a refusal or a failure (10 s at most).
+    @ViewBuilder
+    private func pairButton(phone: CompanionNearbyPhone, companion: CompanionSyncService) -> some View {
+        if companion.pairingStartPhoneID == phone.id {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Connecting…")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(minHeight: 44)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Connecting to \(phone.name)")
+        } else {
+            let busy = companion.pairingPrompt != nil || companion.pairingStartPhoneID != nil
+            let button = Button("Pair…") {
+                companion.pair(withPhone: phone.id)
+            }
+            .font(.subheadline.weight(.semibold))
+            .frame(minHeight: 44)
+            .disabled(busy)
+            .accessibilityLabel("Pair with \(phone.name)")
+            if companion.isConnectedToPeer {
+                button.buttonStyle(.bordered)
+            } else {
+                button.buttonStyle(.borderedProminent).tint(Theme.accent)
+            }
+        }
+    }
+
+    /// Options > Paired Devices, with Remove.
+    @ViewBuilder
+    private func pairedDevicesCard(companion: CompanionSyncService) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Paired Devices")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+                .padding(.horizontal, 4)
+            VStack(spacing: 0) {
+                if companion.pairedDevices.isEmpty {
+                    Text(CompanionSyncService.isReceiverDevice
+                         ? "No iPhone paired yet. Tap Pair… next to your iPhone above."
+                         : "No Mac or iPad paired yet. Open Hi-Res Connect on the Mac or iPad and tap Pair… there.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                } else {
+                    ForEach(Array(companion.pairedDevices.enumerated()), id: \.element.id) { index, device in
+                        if index > 0 { Divider().padding(.leading, 16) }
+                        buttonRow {
+                            HStack(spacing: 12) {
+                                Image(systemName: device.symbolName)
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(device.name)
+                                        .font(.body)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text("Paired \(device.pairedAt.formatted(date: .abbreviated, time: .omitted))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .accessibilityElement(children: .combine)
+                            Button("Remove", role: .destructive) {
+                                companion.removePairedDevice(device.fingerprint)
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .frame(minHeight: 44)
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel("Remove \(device.name)")
+                            .accessibilityHint("Disconnects it. Pair again to use it.")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                    }
+                }
+            }
+            .background(cardBackground)
+        }
     }
 
     // MARK: - Shared Helpers

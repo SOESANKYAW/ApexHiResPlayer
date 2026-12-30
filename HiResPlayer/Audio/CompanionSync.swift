@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Network
 import Observation
 import UIKit
@@ -353,6 +354,36 @@ enum CompanionWireMessage: Codable, Equatable, Sendable {
         return frame
     }
 
+    /// Build 31: the body of one app message (what a sealed record carries).
+    static func encodeBody(_ message: CompanionWireMessage) throws -> Data {
+        try JSONEncoder().encode(message)
+    }
+
+    /// Build 31: an audio chunk's body: `[0x02][16-byte stream UUID][raw bytes]`.
+    static func audioChunkBody(streamID: UUID, data: Data) -> Data {
+        var body = Data(capacity: 17 + data.count)
+        body.append(binaryAudioChunkTag)
+        var rawUUID = streamID.uuid
+        withUnsafeBytes(of: &rawUUID) { body.append(contentsOf: $0) }
+        body.append(data)
+        return body
+    }
+
+    /// One frame's body: an audio chunk or a JSON message. Nil when it is neither.
+    static func decodeBody(_ slice: Data, decoder: JSONDecoder = JSONDecoder()) -> CompanionWireFrame? {
+        if slice.first == binaryAudioChunkTag {
+            guard slice.count >= 17 else { return nil }
+            let uuidBytes = slice.subdata(in: (slice.startIndex + 1)..<(slice.startIndex + 17))
+            let uuid: UUID? = uuidBytes.withUnsafeBytes { raw in
+                guard let ptr = raw.bindMemory(to: uuid_t.self).baseAddress else { return nil }
+                return UUID(uuid: ptr.pointee)
+            }
+            guard let uuid else { return nil }
+            return .audioChunk(streamID: uuid, data: Data(slice.dropFirst(17)))
+        }
+        return (try? decoder.decode(CompanionWireMessage.self, from: slice)).map { .message($0) }
+    }
+
     /// Convenience extractor returning decoded JSON control/metadata messages.
     static func extractFrames(from buffer: inout Data) -> [CompanionWireMessage] {
         extractWireFrames(from: &buffer).compactMap { frame in
@@ -387,18 +418,8 @@ enum CompanionWireMessage: Codable, Equatable, Sendable {
             let slice = Data(buffer[start..<(start + bodyLen)])
             buffer.removeSubrange(buffer.startIndex..<(start + bodyLen))
 
-            if slice.first == binaryAudioChunkTag {
-                guard slice.count >= 17 else { continue }
-                let uuidBytes = slice.subdata(in: 1..<17)
-                let uuid: UUID? = uuidBytes.withUnsafeBytes { raw in
-                    guard let ptr = raw.bindMemory(to: uuid_t.self).baseAddress else { return nil }
-                    return UUID(uuid: ptr.pointee)
-                }
-                guard let uuid else { continue }
-                let payload = Data(slice.dropFirst(17))
-                decoded.append(.audioChunk(streamID: uuid, data: payload))
-            } else if let msg = try? decoder.decode(CompanionWireMessage.self, from: slice) {
-                decoded.append(.message(msg))
+            if let frame = decodeBody(slice, decoder: decoder) {
+                decoded.append(frame)
             }
         }
         return decoded
@@ -490,12 +511,12 @@ struct CompanionSyncBarrier: Equatable, Sendable {
 /// make a receiver think the iPhone is gone. A receiver answers each ping with a pong (activity for the iPhone too).
 final class CompanionPingPump: @unchecked Sendable {
     private let lock = NSLock()
-    private var connections: [NWConnection] = []
+    private var connections: [CompanionSecureChannel] = []
     private var timer: DispatchSourceTimer?
     private let queue = DispatchQueue(label: "com.example.apexhiresplayer.companion.ping", qos: .userInitiated)
 
     /// Empty: the timer stops.
-    func setTargets(_ targets: [NWConnection], interval: Double) {
+    func setTargets(_ targets: [CompanionSecureChannel], interval: Double) {
         lock.lock()
         connections = targets
         let needsTimer = !targets.isEmpty
@@ -517,13 +538,48 @@ final class CompanionPingPump: @unchecked Sendable {
         let targets = connections
         lock.unlock()
         guard !targets.isEmpty,
-              let frame = try? CompanionWireMessage.encodeFrame(.clockPing(id: CompanionSyncService.livenessPingID,
+              let body = try? CompanionWireMessage.encodeBody(.clockPing(id: CompanionSyncService.livenessPingID,
                                                                          senderEpoch: Date().timeIntervalSince1970))
         else { return }
-        for conn in targets {
-            conn.send(content: frame, completion: .contentProcessed { _ in })
+        for channel in targets {
+            channel.sendApp(body)
         }
     }
+}
+
+/// A pairing waiting for this person: who asks, and the code both screens show.
+struct CompanionPairingPrompt: Equatable, Sendable {
+    var connectionID: String
+    var name: String
+    var kind: CompanionDeviceKind
+    var code: String
+    /// The other person already tapped Pair.
+    var peerConfirmed = false
+    /// This person tapped Pair and waits for the other.
+    var localConfirmed = false
+
+    /// "123 456", easier to compare.
+    var spacedCode: String { String(code.prefix(3)) + " " + String(code.suffix(3)) }
+    /// VoiceOver reads the digits one by one.
+    var spokenCode: String { code.map(String.init).joined(separator: " ") }
+
+    var symbolName: String {
+        switch kind {
+        case .mac: return "desktopcomputer"
+        case .ipad: return "ipad"
+        case .iphone: return "iphone"
+        }
+    }
+}
+
+/// Mac / iPad: an iPhone seen on the Wi-Fi.
+struct CompanionNearbyPhone: Identifiable, Equatable, Sendable {
+    var id: String
+    var name: String
+    var fingerprint: String?
+    /// Build 30 or older: it can't pair until it is updated.
+    var isOutdated: Bool
+    var isPaired: Bool
 }
 
 private final class BackgroundTaskTokenBox: @unchecked Sendable {
@@ -644,6 +700,23 @@ final class CompanionSyncService {
         localNetworkBlocked ? .certain : (localNetworkMaybeBlocked ? .probably : .none)
     }
 
+    // Build 31: pairing
+    /// A pairing that waits for this person to compare the code and confirm (one at a time).
+    private(set) var pairingPrompt: CompanionPairingPrompt?
+    /// One calm line about the last pairing or a device that was turned away (nil = nothing to say).
+    private(set) var pairingNotice: String?
+    /// The devices this one trusts, newest first (Options > Paired Devices).
+    private(set) var pairedDevices: [CompanionTrustedDevice] = []
+    /// iPhone: devices with an older app that tried to connect lately (they need the update).
+    private(set) var outdatedPeerNames: [String] = []
+    /// Mac / iPad: the iPhones on the Wi-Fi right now.
+    private(set) var nearbyPhones: [CompanionNearbyPhone] = []
+    /// iPhone: Hi-Res Connect is open on screen, the only time a new device may ask to pair.
+    private(set) var pairingWindowOpen = false
+    /// Mac / iPad (Build 32): Pair… was tapped for this nearby iPhone (its `CompanionNearbyPhone.id`) and no code,
+    /// refusal or failure has come back yet. Its button shows "Connecting…" meanwhile and can't be tapped again.
+    private(set) var pairingStartPhoneID: String?
+
     /// Stays the same for this receiver across launches; sent in hello so the iPhone knows it again.
     static var receiverID: String {
         let key = "companionReceiverID"
@@ -659,7 +732,9 @@ final class CompanionSyncService {
     }
 
     @ObservationIgnored private weak var player: PlayerController?
-    @ObservationIgnored private let netQueue = DispatchQueue(label: "com.example.apexhiresplayer.companion", qos: .utility)
+    // User-initiated (utility until Build 30): it now opens every sealed audio chunk, and utility work is the
+    // first to be slowed on a busy device (a 106 MB loopback transfer then took 9–11 s instead of under 1 s).
+    @ObservationIgnored private let netQueue = DispatchQueue(label: "com.example.apexhiresplayer.companion", qos: .userInitiated)
     @ObservationIgnored private var started = false
     @ObservationIgnored private var appNapActivityToken: NSObjectProtocol?
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
@@ -680,6 +755,10 @@ final class CompanionSyncService {
     @ObservationIgnored private var listenerWaitingWatchdogWork: DispatchWorkItem?
     @ObservationIgnored private var listenerRestartWork: DispatchWorkItem?
     @ObservationIgnored private var peerConnections: [String: NWConnection] = [:]
+    /// The secure channel of each trusted receiver in `peerConnections`.
+    @ObservationIgnored private var peerChannels: [String: CompanionSecureChannel] = [:]
+    /// Connections still in their handshake or pairing (not listed, nothing sent or taken), and old-app ones held.
+    @ObservationIgnored private var pendingPeers: [String: PendingPeer] = [:]
     @ObservationIgnored private var readyPeerIDs: Set<String> = []
     @ObservationIgnored private var peerInfoByID: [String: CompanionPeerInfo] = [:]
     @ObservationIgnored private var peerLastActivityEpoch: [String: Double] = [:]
@@ -726,8 +805,30 @@ final class CompanionSyncService {
     // Receiver (Mac / iPad) browser, reconnect watchdog & direct audio storage state
     @ObservationIgnored private var browser: NWBrowser?
     @ObservationIgnored private var clientConnection: NWConnection?
+    @ObservationIgnored private var clientChannel: CompanionSecureChannel?
+    /// Ends a handshake or a pairing that takes too long.
+    @ObservationIgnored private var clientHandshakeWork: DispatchWorkItem?
+    /// The latest Bonjour results, to pair with one of them.
+    @ObservationIgnored private var browseEndpoints: [String: NWEndpoint] = [:]
+    /// iPhones that said they don't know this device (any more), or are an older app: not tried again by itself
+    /// until the person taps Pair or Reconnect.
+    @ObservationIgnored private var refusedPhoneFingerprints: Set<String> = []
+    /// Tests (no Bonjour): the one iPhone refused this device, so it is not tried again by itself.
+    @ObservationIgnored private var loopbackAutoConnectHeld = false
+    @ObservationIgnored private var outdatedExpiryWork: DispatchWorkItem?
+    /// Receiver: the connection now is a pairing the person started (not replaced by Bonjour results).
+    @ObservationIgnored private var clientPairingMode = false
+    /// Receiver: the name of the iPhone the person tapped Pair… for (for the status line and the notices).
+    @ObservationIgnored private var clientPairingName = "iPhone"
+    /// Ends the "Connecting…" of a Pair… tap after `pairingStartSeconds` at the latest.
+    @ObservationIgnored private var pairingStartWork: DispatchWorkItem?
     @ObservationIgnored private var clientEndpoint: NWEndpoint?
-    @ObservationIgnored private var lastDiscoveredEndpoint: NWEndpoint?
+    /// The paired iPhone chosen by itself, and its fingerprint: kept and cleared together (Build 32), so a
+    /// reconnect to the same address checks that the same iPhone answers.
+    @ObservationIgnored private var lastDiscoveredEndpoint: NWEndpoint? {
+        didSet { if lastDiscoveredEndpoint == nil { lastDiscoveredFingerprint = nil } }
+    }
+    @ObservationIgnored private var lastDiscoveredFingerprint: String?
     @ObservationIgnored private var consecutiveFailedReconnects = 0
     @ObservationIgnored private var clientConnectionIsActive = false
     @ObservationIgnored private var lastServerActivityEpoch: Double = 0
@@ -762,6 +863,12 @@ final class CompanionSyncService {
         let isPlaying: Bool
         let position: Double
         let senderEpoch: Double
+    }
+
+    private struct PendingPeer {
+        let connection: NWConnection
+        let channel: CompanionSecureChannel
+        var timeout: DispatchWorkItem?
     }
 
     private struct JoiningStreamState {
@@ -1034,7 +1141,14 @@ final class CompanionSyncService {
         var bytesWritten: Int64 = 0
     }
 
-    private init() { loopback = nil }
+    private init() {
+        loopback = nil
+        trustStore = .shared
+        pairedDevices = trustStore.trustedDevices
+    }
+
+    /// This device's identity and paired devices (the app's own, or a test's).
+    @ObservationIgnored let trustStore: CompanionTrustStore
 
     /// Tests only: another service in the same process, with its own role, name and receiver ID, that finds its
     /// peer at a loopback address instead of by Bonjour. The app only uses `shared`, which never has this.
@@ -1047,16 +1161,28 @@ final class CompanionSyncService {
         var senderEndpoint: NWEndpoint?
         /// The files this instance writes in the shared cache folder start with this.
         var cacheFilePrefix: String = ""
+        /// Its own identity and paired devices, in a test folder.
+        var trustStore: CompanionTrustStore?
     }
 
     @ObservationIgnored private let loopback: LoopbackSetup?
     /// Tests: the sender's loopback port once it listens.
     @ObservationIgnored private(set) var loopbackListenPort: UInt16?
 
-    init(loopback: LoopbackSetup) { self.loopback = loopback }
+    init(loopback: LoopbackSetup) {
+        self.loopback = loopback
+        trustStore = loopback.trustStore ?? CompanionTrustStore(directory: FileManager.default.temporaryDirectory
+            .appendingPathComponent("hrc-test-\(UUID().uuidString)", isDirectory: true))
+        pairedDevices = trustStore.trustedDevices
+    }
 
     private var isReceiverRole: Bool { loopback?.isReceiver ?? Self.isReceiverDevice }
     private var myName: String { loopback?.deviceName ?? Self.localDeviceName }
+    private var myKind: CompanionDeviceKind { loopback?.kind ?? Self.currentDeviceKind }
+    private var myReceiverID: String? {
+        guard isReceiverRole else { return nil }
+        return loopback != nil ? loopback?.receiverID : Self.receiverID
+    }
     private var myHello: CompanionWireMessage {
         guard let loopback else { return Self.receiverHello }
         return .helloPeer(deviceName: loopback.deviceName, kind: loopback.kind, receiverID: loopback.receiverID)
@@ -1084,11 +1210,22 @@ final class CompanionSyncService {
         waitingWatchdogWork?.cancel()
         receiverLivenessTimer?.invalidate()
         receiverLivenessTimer = nil
+        clientHandshakeWork?.cancel()
+        clientChannel?.close()
         clientConnection?.cancel()
         clientConnection = nil
+        clientChannel = nil
         listener?.cancel()
         listener = nil
         for conn in peerConnections.values { conn.cancel() }
+        for pending in pendingPeers.values {
+            pending.timeout?.cancel()
+            pending.channel.close()
+            pending.connection.cancel()
+        }
+        pendingPeers.removeAll()
+        pairingPrompt = nil
+        endPairingStart()
         pingPump.setTargets([], interval: Self.streamingPingIntervalSeconds)
         cancelSingleReceiverGrace()
     }
@@ -1107,10 +1244,10 @@ final class CompanionSyncService {
         #endif
         startNetworkPathMonitor()
         if self.isReceiverRole {
-            connectionStatusText = "Searching for iPhone on Wi-Fi…"
+            refreshReceiverStatus()
             startMacBrowser()
         } else {
-            connectionStatusText = "Ready for Mac / iPad"
+            connectionStatusText = Self.phoneReadyText
             startPhonePublisher()
         }
     }
@@ -1194,8 +1331,14 @@ final class CompanionSyncService {
             reconnectWork?.cancel()
             waitingWatchdogWork?.cancel()
             cancelOrphanDirectPlaybackStopTimer()
+            clientHandshakeWork?.cancel()
+            clientChannel?.close()
+            clientChannel = nil
             clientConnection?.cancel()
             clientConnection = nil
+            clientPairingMode = false
+            endPairingStart()
+            if pairingPrompt?.connectionID == "iphone" { pairingPrompt = nil }
             stopLocalNetworkCheck()
             bonjourPeerVisible = false
             clientEndpoint = nil
@@ -1205,7 +1348,7 @@ final class CompanionSyncService {
             resetMacClientState()
             browser?.cancel()
             browser = nil
-            connectionStatusText = "Searching for iPhone on Wi-Fi…"
+            refreshReceiverStatus()
             startMacBrowser()
         } else {
             if listener == nil || listenerIsWaiting || peerConnections.isEmpty {
@@ -1303,6 +1446,190 @@ final class CompanionSyncService {
 
     func requestExpandMirror() {
         requestMirrorOpenToken += 1
+    }
+
+    // MARK: - Build 31: pairing (only ever started by the person)
+
+    /// Refresh or Reconnect tapped: iPhones that turned this device away are tried again too.
+    func reconnectFromUser() {
+        refusedPhoneFingerprints.removeAll()
+        loopbackAutoConnectHeld = false
+        pairingNotice = nil
+        reconnectNow()
+    }
+
+    /// iPhone: Hi-Res Connect is on screen (a new Mac or iPad may ask to pair) or not any more.
+    func setPairingWindowOpen(_ open: Bool) {
+        guard !isReceiverRole, pairingWindowOpen != open else { return }
+        pairingWindowOpen = open
+        if !open {
+            if let prompt = pairingPrompt {
+                pendingPeers[prompt.connectionID]?.channel.declinePairing()
+                dropPending(prompt.connectionID, after: 0.3)
+                pairingPrompt = nil
+            }
+            pairingNotice = nil
+        }
+    }
+
+    /// What a Pair… tap did (Build 32: never nothing without a word).
+    enum PairTapResult: Equatable, Sendable {
+        /// The connection to the iPhone starts; its button shows "Connecting…".
+        case started
+        /// A pairing is going on already (a second tap, or a code on screen): nothing changes.
+        case alreadyPairing
+        /// The iPhone's address isn't known (any more): a notice says so and Bonjour looks again.
+        case notFound
+        /// Not a Mac or iPad.
+        case notReceiver
+    }
+
+    /// The longest a Pair… tap shows "Connecting…" before the code, a refusal or a failure.
+    nonisolated static let pairingStartSeconds: Double = 10
+
+    /// Mac / iPad: Pair… tapped for an iPhone it doesn't know.
+    @discardableResult
+    func pair(withPhone phoneID: String) -> PairTapResult {
+        guard isReceiverRole else { return .notReceiver }
+        let phone = nearbyPhones.first { $0.id == phoneID }
+        let shortFingerprint = phone?.fingerprint.map { String($0.prefix(8)) } ?? "none"
+        guard pairingPrompt == nil, pairingStartPhoneID == nil else {
+            companionConnectLog.notice("pairing: Pair… tap for \(shortFingerprint, privacy: .public) ignored, a pairing is going on")
+            return .alreadyPairing
+        }
+        let endpoint: NWEndpoint? = browseEndpoints[phoneID] ?? (loopback?.senderEndpoint.flatMap { phoneID == "loopback" ? $0 : nil })
+        let name = phone?.name ?? "The iPhone"
+        guard let endpoint else {
+            companionConnectLog.notice("pairing: Pair… tap for \(shortFingerprint, privacy: .public) without a known address, looking again")
+            pairingNotice = Self.pairingNotFoundText(phoneName: name)
+            restartBrowserAfterLostPhone()
+            return .notFound
+        }
+        companionConnectLog.notice("pairing: Pair… tapped for \(shortFingerprint, privacy: .public)")
+        if let fingerprint = phone?.fingerprint {
+            refusedPhoneFingerprints.remove(fingerprint)
+        }
+        loopbackAutoConnectHeld = false
+        pairingNotice = nil
+        resetMacClientState()
+        clientPairingName = phone?.name ?? "iPhone"
+        beginPairingStart(phoneID: phoneID, shortFingerprint: shortFingerprint)
+        connectToDiscoveredEndpoint(endpoint, mode: .pair)
+        return .started
+    }
+
+    /// The Pair… button turns into "Connecting…" until the code, a refusal, a failure or the time limit.
+    private func beginPairingStart(phoneID: String, shortFingerprint: String) {
+        pairingStartWork?.cancel()
+        pairingStartPhoneID = phoneID
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.pairingStartPhoneID == phoneID, self.pairingPrompt == nil else { return }
+                companionConnectLog.notice("pairing: connect time-out after \(Int(Self.pairingStartSeconds), privacy: .public) s for \(shortFingerprint, privacy: .public)")
+                self.pairingNotice = Self.pairingNoAnswerText(phoneName: self.clientPairingName)
+                self.endPairingStart()
+                if self.clientPairingMode, self.clientChannel?.isEstablished != true {
+                    self.clientConnection?.cancel()
+                }
+            }
+        }
+        pairingStartWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.pairingStartSeconds, execute: work)
+    }
+
+    /// The Pair… tap has its answer (or none is coming): the button shows Pair… again.
+    private func endPairingStart() {
+        pairingStartWork?.cancel()
+        pairingStartWork = nil
+        if pairingStartPhoneID != nil { pairingStartPhoneID = nil }
+    }
+
+    /// A Pair… tap found no address: Bonjour starts over, so the list is fresh again in a moment.
+    private func restartBrowserAfterLostPhone() {
+        guard loopback == nil, started else { return }
+        browserRestartWork?.cancel()
+        browserRestartWork = nil
+        browser?.cancel()
+        browser = nil
+        startMacBrowser()
+    }
+
+    nonisolated static func pairingNotFoundText(phoneName: String) -> String {
+        "\(phoneName) isn't reachable right now. Hi-Res Connect is looking for it again; tap Pair… in a moment."
+    }
+
+    nonisolated static func pairingNoAnswerText(phoneName: String) -> String {
+        "\(phoneName) didn't answer. Keep Hi-Res Connect open on the iPhone and try again."
+    }
+
+    /// Pair tapped by this person (the code is the same on both screens).
+    func confirmPairing() {
+        guard var prompt = pairingPrompt, !prompt.localConfirmed else { return }
+        let channel = isReceiverRole ? clientChannel : pendingPeers[prompt.connectionID]?.channel
+        guard let channel else { return }
+        prompt.localConfirmed = true
+        pairingPrompt = prompt
+        guard let identity = channel.confirmPairing() else { return }
+        // The other person had confirmed already: trusted now.
+        if isReceiverRole {
+            if let conn = clientConnection { handleReceiverChannelEvent(.established(identity, newlyPaired: true), conn: conn) }
+        } else {
+            handlePhoneChannelEvent(.established(identity, newlyPaired: true), peerID: prompt.connectionID)
+        }
+    }
+
+    /// Don't Pair tapped: nothing is trusted, and the other side is told.
+    func declinePairing() {
+        guard let prompt = pairingPrompt else { return }
+        pairingPrompt = nil
+        pairingNotice = nil
+        if isReceiverRole {
+            clientChannel?.declinePairing()
+            if let conn = clientConnection {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { conn.cancel() }
+            }
+            if let fingerprint = clientChannel?.peerIdentity?.fingerprint { refusedPhoneFingerprints.insert(fingerprint) }
+            if loopback != nil { loopbackAutoConnectHeld = true }
+        } else {
+            pendingPeers[prompt.connectionID]?.channel.declinePairing()
+            dropPending(prompt.connectionID, after: 0.3)
+        }
+    }
+
+    /// Options > Paired Devices > Remove: forgotten, and its connection (if any) ends at once.
+    func removePairedDevice(_ fingerprint: String) {
+        trustStore.remove(fingerprint: fingerprint)
+        pairedDevices = trustStore.trustedDevices
+        companionConnectLog.notice("pairing: removed \(fingerprint.prefix(8), privacy: .public)")
+        if isReceiverRole {
+            if clientChannel?.peerIdentity?.fingerprint == fingerprint {
+                if player?.isPlayingDirectRemote == true {
+                    directRemoteTrackHash = nil
+                    player?.stopDirectRemotePlayback()
+                    BackgroundStandbyAudio.shared.setRemoteReceivingSessionActive(false)
+                }
+                reconnectNow()
+            }
+            nearbyPhones = nearbyPhones.map { phone in
+                var p = phone
+                if p.fingerprint == fingerprint { p.isPaired = false }
+                return p
+            }
+        } else {
+            for (pid, channel) in peerChannels where channel.peerIdentity?.fingerprint == fingerprint {
+                if activeDirectPeerIDs.contains(pid) {
+                    // Out of the group for good (never put back), and the device is told to stop.
+                    let stoppedAll = stopDirectStreamOnMac(onlyPeerID: pid)
+                    if stoppedAll { player?.handleDirectPeerDisconnected() }
+                }
+                if let key = stableKeyByPeerID[pid] { rejoinBook.forget(key) }
+                if let conn = peerConnections[pid] {
+                    channel.close()
+                    handlePeerDisconnected(peerID: pid, expectedConnection: conn, reason: "removed from paired devices")
+                    conn.cancel()
+                }
+            }
+        }
     }
 
     func notifyMacSwitchedToLocal() {
@@ -1505,12 +1832,12 @@ final class CompanionSyncService {
         directTransferProgress = 0
         directTransferLabel = "Streaming \(track.formatShortName)…"
 
-        let streamTargets: [(String, NWConnection)] = validTargets.sorted().compactMap { pid in
-            guard let conn = peerConnections[pid] else { return nil }
-            return (pid, conn)
+        let streamTargets: [StreamTarget] = validTargets.sorted().compactMap { pid in
+            guard let conn = peerConnections[pid], let channel = peerChannels[pid] else { return nil }
+            return StreamTarget(peerID: pid, connection: conn, channel: channel)
         }
-        for (pid, _) in streamTargets {
-            send(.directStreamStart(offer), to: pid)
+        for target in streamTargets {
+            send(.directStreamStart(offer), to: target.peerID)
         }
 
         if useSyncedStart {
@@ -1570,7 +1897,7 @@ final class CompanionSyncService {
                     let skippedSet = await MainActor.run { [weak self] in
                         self?.skippedPeersByStreamID[streamID] ?? []
                     }
-                    let remainingTargets = streamTargets.filter { !skippedSet.contains($0.0) }
+                    let remainingTargets = streamTargets.filter { !skippedSet.contains($0.peerID) }
                     if remainingTargets.isEmpty {
                         await MainActor.run { [weak self] in
                             guard let self, self.activeOutgoingStreamID == streamID else { return }
@@ -1584,11 +1911,11 @@ final class CompanionSyncService {
                     let chunk = try handle.read(upToCount: chunkSize) ?? Data()
                     if chunk.isEmpty { break }
 
-                    let frame = CompanionWireMessage.encodeAudioChunk(streamID: streamID, data: chunk)
+                    let body = CompanionWireMessage.audioChunkBody(streamID: streamID, data: chunk)
                     await withTaskGroup(of: Void.self) { group in
-                        for (_, conn) in remainingTargets {
+                        for target in remainingTargets {
                             group.addTask {
-                                await Self.sendFrameWithBackpressure(frame, on: conn)
+                                await Self.sendFrameWithBackpressure(body, on: target)
                             }
                         }
                     }
@@ -1598,7 +1925,7 @@ final class CompanionSyncService {
                     if now - lastReport >= 0.10 || sentBytes >= actualSize {
                         lastReport = now
                         let ratio = actualSize > 0 ? min(1.0, Double(sentBytes) / Double(actualSize)) : 0.5
-                        let progressedPeers = remainingTargets.map(\.0)
+                        let progressedPeers = remainingTargets.map(\.peerID)
                         await MainActor.run { [weak self] in
                             guard let self, self.activeOutgoingStreamID == streamID else { return }
                             self.directTransferProgress = ratio
@@ -1612,8 +1939,8 @@ final class CompanionSyncService {
                 await MainActor.run { [weak self] in
                     guard let self, self.activeOutgoingStreamID == streamID else { return }
                     let skippedSet = self.skippedPeersByStreamID[streamID] ?? []
-                    for (pid, _) in streamTargets where !skippedSet.contains(pid) {
-                        self.send(.directStreamEnd(streamID), to: pid)
+                    for target in streamTargets where !skippedSet.contains(target.peerID) {
+                        self.send(.directStreamEnd(streamID), to: target.peerID)
                     }
                     self.isTransferringToMac = false
                     self.directTransferProgress = 1.0
@@ -1622,8 +1949,8 @@ final class CompanionSyncService {
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self, self.activeOutgoingStreamID == streamID else { return }
-                    for (pid, _) in streamTargets {
-                        self.send(.directStreamAbort(streamID), to: pid)
+                    for target in streamTargets {
+                        self.send(.directStreamAbort(streamID), to: target.peerID)
                     }
                     self.isTransferringToMac = false
                     self.directTransferProgress = 0
@@ -1637,7 +1964,8 @@ final class CompanionSyncService {
 
     /// Streams a track only to a late-joining peer (e.g. adding iPad mid-song while Mac keeps playing uninterrupted).
     func joinPeerToActiveDirectStream(peerID: String, track: Track, livePosition: Double, isPlaying: Bool) {
-        guard !self.isReceiverRole, let targetConn = peerConnections[peerID] else { return }
+        guard !self.isReceiverRole, let targetConn = peerConnections[peerID], let targetChannel = peerChannels[peerID] else { return }
+        let joinTarget = StreamTarget(peerID: peerID, connection: targetConn, channel: targetChannel)
 
         joinTasksByPeerID[peerID]?.cancel()
         activeDirectPeerIDs.insert(peerID)
@@ -1712,8 +2040,8 @@ final class CompanionSyncService {
                     }
                     let chunk = try handle.read(upToCount: chunkSize) ?? Data()
                     if chunk.isEmpty { break }
-                    let frame = CompanionWireMessage.encodeAudioChunk(streamID: joinStreamID, data: chunk)
-                    await Self.sendFrameWithBackpressure(frame, on: targetConn)
+                    let body = CompanionWireMessage.audioChunkBody(streamID: joinStreamID, data: chunk)
+                    await Self.sendFrameWithBackpressure(body, on: joinTarget)
                     sentBytes += Int64(chunk.count)
                     let now = CFAbsoluteTimeGetCurrent()
                     if now - lastReport >= 0.10 || sentBytes >= offer.fileSize {
@@ -1885,7 +2213,7 @@ final class CompanionSyncService {
     private func refreshPingPump() {
         guard !self.isReceiverRole else { return }
         let streaming = player?.isDirectMacOutput == true && (!activeDirectPeerIDs.isEmpty || isAwaitingDroppedReceiver)
-        let targets = streaming ? readyPeerIDs.compactMap { peerConnections[$0] } : []
+        let targets = streaming ? readyPeerIDs.compactMap { peerChannels[$0] } : []
         pingPump.setTargets(targets, interval: Self.streamingPingIntervalSeconds)
     }
 
@@ -2132,15 +2460,24 @@ final class CompanionSyncService {
         directTransferLabel = ""
     }
 
-    private nonisolated static func sendFrameWithBackpressure(_ frame: Data, on conn: NWConnection) async {
+    /// Seals and sends one chunk; returns when the connection has taken it (the upload's back pressure).
+    private nonisolated static func sendFrameWithBackpressure(_ body: Data, on target: StreamTarget) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            conn.send(content: frame, completion: .contentProcessed { error in
+            let sent = target.channel.sendApp(body) { error in
                 if error != nil {
-                    conn.cancel()
+                    target.connection.cancel()
                 }
                 continuation.resume()
-            })
+            }
+            if !sent { continuation.resume() }
         }
+    }
+
+    /// One receiver of an upload: its connection and its secure channel.
+    private struct StreamTarget: @unchecked Sendable {
+        let peerID: String
+        let connection: NWConnection
+        let channel: CompanionSecureChannel
     }
 
     // MARK: - Clock Sync (NTP-Style Minimum RTT Offset Calibration) & Liveness
@@ -2231,7 +2568,11 @@ final class CompanionSyncService {
                 l = try NWListener(using: params)
             } else {
                 l = try NWListener(using: Self.makeTCPParameters())
-                l.service = NWListener.Service(name: self.myName, type: Self.bonjourType)
+                // The fingerprint lets a Mac or iPad pick its own paired iPhone among several, before connecting.
+                var txt = [HiResSecure.txtVersionKey: String(HiResSecure.version)]
+                if let fingerprint = trustStore.fingerprint { txt[HiResSecure.txtFingerprintKey] = fingerprint }
+                l.service = NWListener.Service(name: self.myName, type: Self.bonjourType, domain: nil,
+                                               txtRecord: NWTXTRecord(txt))
             }
             l.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor [weak self] in
@@ -2245,7 +2586,7 @@ final class CompanionSyncService {
                         self.listenerRestartWork?.cancel()
                         self.listenerRestartWork = nil
                         if !self.isConnectedToPeer {
-                            self.connectionStatusText = "Ready for Mac / iPad"
+                            self.connectionStatusText = Self.phoneReadyText
                         }
                     case .waiting(let err):
                         self.listenerIsWaiting = true
@@ -2320,29 +2661,31 @@ final class CompanionSyncService {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
     }
 
+    /// A receiver connects: nothing is listed, sent or taken until its handshake proves a device this iPhone
+    /// trusts, or a pairing both people confirmed.
     private func acceptPeerConnection(_ conn: NWConnection) {
+        guard pendingPeers.count < HiResSecure.maxPendingConnections, let key = try? trustStore.identityKey() else {
+            companionConnectLog.notice("refused: too many connections in their handshake, or no identity yet")
+            conn.cancel()
+            return
+        }
         let peerID = UUID().uuidString
-        peerConnections[peerID] = conn
-        peerInfoByID[peerID] = CompanionPeerInfo(id: peerID, name: "Receiver", kind: .mac)
-        peerLastActivityEpoch[peerID] = Date().timeIntervalSince1970
-        ensureClockPingTimer()
-        refreshConnectedReceivers()
+        let store = trustStore
+        let channel = CompanionSecureChannel(
+            role: .responder, identity: key, name: myName, kind: myKind, receiverID: nil,
+            isTrusted: { store.isTrusted($0) },
+            transport: { data, done in
+                conn.send(content: data, completion: .contentProcessed { error in done(error) })
+            })
+        pendingPeers[peerID] = PendingPeer(connection: conn, channel: channel)
 
         conn.stateUpdateHandler = { [weak self] state in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 switch state {
                 case .ready:
-                    guard self.peerConnections[peerID] === conn else { return }
-                    self.readyPeerIDs.insert(peerID)
-                    self.peerLastActivityEpoch[peerID] = Date().timeIntervalSince1970
-                    self.lastSentFullAssetHash = nil
-                    companionConnectLog.info("connect: receiver \(Self.shortID(peerID), privacy: .public) ready")
-                    self.calibratePeerOnReady(peerID)
-                    self.refreshPingPump()
-                    if let p = self.player {
-                        self.broadcastCurrentState(from: p)
-                    }
+                    guard self.pendingPeers[peerID]?.connection === conn else { return }
+                    self.armPendingTimeout(peerID, seconds: HiResSecure.handshakeSeconds, reason: "handshake time-out")
                 case .failed(let err):
                     self.handlePeerDisconnected(peerID: peerID, expectedConnection: conn, reason: "failed: \(err.debugDescription)")
                 case .cancelled:
@@ -2353,11 +2696,178 @@ final class CompanionSyncService {
             }
         }
         conn.start(queue: netQueue)
-        receiveLoop(on: conn, buffer: Data(), isMacClient: false, peerID: peerID)
+        receiveLoop(on: conn, channel: channel, isMacClient: false, peerID: peerID)
+    }
+
+    /// Closes a connection still in its handshake (or pairing) when it takes longer than `seconds`.
+    private func armPendingTimeout(_ peerID: String, seconds: Double, reason: String) {
+        pendingPeers[peerID]?.timeout?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let pending = self.pendingPeers[peerID] else { return }
+                companionConnectLog.notice("refused: receiver \(Self.shortID(peerID), privacy: .public): \(reason, privacy: .public)")
+                if self.pairingPrompt?.connectionID == peerID {
+                    self.pairingPrompt = nil
+                    self.pairingNotice = "Pairing timed out. Try again."
+                    pending.channel.declinePairing()
+                }
+                self.dropPending(peerID)
+            }
+        }
+        pendingPeers[peerID]?.timeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    /// Ends a connection that never became trusted (after what was queued for it has gone out).
+    private func dropPending(_ peerID: String, after delay: Double = 0) {
+        guard let pending = pendingPeers.removeValue(forKey: peerID) else { return }
+        pending.timeout?.cancel()
+        pending.channel.close()
+        if pairingPrompt?.connectionID == peerID { pairingPrompt = nil }
+        if delay > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { pending.connection.cancel() }
+        } else {
+            pending.connection.cancel()
+        }
+    }
+
+    /// iPhone: a handshake step from a receiver.
+    private func handlePhoneChannelEvent(_ event: CompanionSecureChannel.Event, peerID: String) {
+        guard let pending = pendingPeers[peerID] else { return }
+        let channel = pending.channel
+        switch event {
+        case .oldPeer(let name):
+            let label = name ?? "A Mac or iPad"
+            companionConnectLog.notice("refused: receiver \(Self.shortID(peerID), privacy: .public) uses an older app (Build 30 or before)")
+            noteOutdatedPeer(label)
+            // Held open quietly: an older app reconnects at once when it is closed, and every few seconds after.
+            let held = pendingPeers.values.filter { $0.channel.isOldPeer }.count
+            if held > HiResSecure.maxHeldOldConnections {
+                dropPending(peerID)
+            } else {
+                armPendingTimeout(peerID, seconds: HiResSecure.oldPeerHoldSeconds, reason: "older app, held long enough")
+            }
+        case .peerIdentified(let identity, let mode):
+            let verdict = Self.phoneVerdict(mode: mode, trusted: trustStore.isTrusted(identity.publicKey),
+                                            windowOpen: pairingWindowOpen,
+                                            otherPairing: pairingPrompt != nil && pairingPrompt?.connectionID != peerID)
+            companionConnectLog.info("handshake: receiver \(identity.fingerprint.prefix(8), privacy: .public) asks \(mode.rawValue, privacy: .public): \(verdict.rawValue, privacy: .public)")
+            if verdict == .pairing, let code = channel.sendVerdict(.pairing) {
+                pairingNotice = nil
+                pairingPrompt = CompanionPairingPrompt(connectionID: peerID, name: identity.name, kind: identity.kind, code: code)
+                armPendingTimeout(peerID, seconds: HiResSecure.pairingSeconds, reason: "pairing not confirmed in time")
+            } else {
+                channel.sendVerdict(verdict)
+                if verdict == .accepted {
+                    armPendingTimeout(peerID, seconds: HiResSecure.handshakeSeconds, reason: "no ready after accepted")
+                } else {
+                    if mode == .reconnect { pairingNotice = nil }
+                    dropPending(peerID, after: 0.3)
+                }
+            }
+        case .peerConfirmedPairing:
+            if pairingPrompt?.connectionID == peerID { pairingPrompt?.peerConfirmed = true }
+        case .established(let identity, let newlyPaired):
+            if newlyPaired { completePairing(identity, peerID: peerID) }
+            promotePendingPeer(peerID, identity: identity)
+        case .declined:
+            if pairingPrompt?.connectionID == peerID {
+                pairingPrompt = nil
+                pairingNotice = "\(pending.channel.peerIdentity?.name ?? "The other device") didn't pair."
+            }
+            dropPending(peerID)
+        case .closed(let reason):
+            companionConnectLog.notice("refused: receiver \(Self.shortID(peerID), privacy: .public): \(reason, privacy: .public)")
+            if pairingPrompt?.connectionID == peerID {
+                pairingPrompt = nil
+                pairingNotice = "Pairing stopped. Try again."
+            }
+            dropPending(peerID)
+        case .pairingCode, .refused:
+            break
+        }
+    }
+
+    /// The iPhone's answer to a receiver: known ones connect; a new one only pairs, only while Hi-Res Connect is
+    /// open here, and one at a time.
+    nonisolated static func phoneVerdict(mode: CompanionSecureChannel.Mode, trusted: Bool, windowOpen: Bool,
+                                         otherPairing: Bool) -> CompanionSecureChannel.Verdict {
+        switch mode {
+        case .reconnect:
+            return trusted ? .accepted : .unknown
+        case .pair:
+            guard windowOpen else { return .notOpen }
+            return otherPairing ? .busy : .pairing
+        }
+    }
+
+    /// Both people confirmed: the device is trusted from now on.
+    private func completePairing(_ identity: CompanionSecureChannel.PeerIdentity, peerID: String?) {
+        trustStore.trust(CompanionTrustedDevice(publicKey: identity.publicKey, name: identity.name, kind: identity.kind,
+                                                receiverID: identity.receiverID, pairedAt: Date()))
+        pairedDevices = trustStore.trustedDevices
+        // Mac / iPad: out of "Other iPhones Nearby" at once, not only at Bonjour's next change.
+        nearbyPhones = nearbyPhones.map { phone in
+            var p = phone
+            if p.fingerprint == identity.fingerprint { p.isPaired = true }
+            return p
+        }
+        if pairingPrompt == nil || pairingPrompt?.connectionID == peerID || peerID == nil { pairingPrompt = nil }
+        pairingNotice = "Paired with \(identity.name)."
+        refusedPhoneFingerprints.remove(identity.fingerprint)
+        companionConnectLog.notice("pairing: paired with \(identity.fingerprint.prefix(8), privacy: .public)")
+    }
+
+    /// A trusted receiver: listed and served from now on, as every connection was before Build 31.
+    private func promotePendingPeer(_ peerID: String, identity: CompanionSecureChannel.PeerIdentity) {
+        guard let pending = pendingPeers.removeValue(forKey: peerID) else { return }
+        pending.timeout?.cancel()
+        let conn = pending.connection
+        peerConnections[peerID] = conn
+        peerChannels[peerID] = pending.channel
+        peerInfoByID[peerID] = CompanionPeerInfo(id: peerID, name: identity.name, kind: identity.kind)
+        readyPeerIDs.insert(peerID)
+        peerLastActivityEpoch[peerID] = Date().timeIntervalSince1970
+        lastSentFullAssetHash = nil
+        ensureClockPingTimer()
+        refreshConnectedReceivers()
+        companionConnectLog.info("connect: receiver \(Self.shortID(peerID), privacy: .public) ready (secure, \(identity.fingerprint.prefix(8), privacy: .public))")
+        // Clock calibration only now: before the handshake nothing is sent.
+        calibratePeerOnReady(peerID)
+        refreshPingPump()
+        if let p = player {
+            broadcastCurrentState(from: p)
+        }
+    }
+
+    private func noteOutdatedPeer(_ name: String) {
+        if !outdatedPeerNames.contains(name) { outdatedPeerNames.append(name) }
+        outdatedExpiryWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.outdatedPeerNames = [] }
+        }
+        outdatedExpiryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: work)
+    }
+
+    /// Text for a device with an older app.
+    nonisolated static func outdatedText(name: String, otherIsPhone: Bool) -> String {
+        otherIsPhone
+            ? "\(name) has an older Apex Hi-Res Player. Update it on the iPhone to connect."
+            : "\(name) has an older Apex Hi-Res Player. Update it there to connect."
     }
 
     private func handlePeerDisconnected(peerID: String, expectedConnection: NWConnection, reason: String = "connection closed") {
+        if let pending = pendingPeers[peerID], pending.connection === expectedConnection {
+            if pairingPrompt?.connectionID == peerID {
+                pairingPrompt = nil
+                pairingNotice = "Pairing stopped: the connection closed."
+            }
+            dropPending(peerID)
+            return
+        }
         guard peerConnections[peerID] === expectedConnection else { return }
+        peerChannels.removeValue(forKey: peerID)?.close()
         let info = peerInfoByID[peerID]
         let stableKey = stableKeyByPeerID.removeValue(forKey: peerID)
         streamIDByPeerID.removeValue(forKey: peerID)
@@ -2455,39 +2965,25 @@ final class CompanionSyncService {
         if isConnectedToPeer {
             connectionStatusText = "Connected to \(sorted.map(\.name).joined(separator: ", "))"
         } else {
-            connectionStatusText = "Ready for Mac / iPad"
+            connectionStatusText = Self.phoneReadyText
         }
     }
 
+    /// Only to a trusted receiver, sealed.
     private func send(_ message: CompanionWireMessage, to peerID: String) {
-        guard let conn = peerConnections[peerID] else { return }
-        let frame: Data
-        do {
-            frame = try CompanionWireMessage.encodeFrame(message)
-        } catch {
-            return
+        guard let conn = peerConnections[peerID], let channel = peerChannels[peerID],
+              let body = try? CompanionWireMessage.encodeBody(message) else { return }
+        channel.sendApp(body) { error in
+            if error != nil { conn.cancel() }
         }
-        conn.send(content: frame, completion: .contentProcessed { error in
-            if error != nil {
-                conn.cancel()
-            }
-        })
     }
 
     private func sendToAllPeers(_ message: CompanionWireMessage) {
-        guard !peerConnections.isEmpty else { return }
-        let frame: Data
-        do {
-            frame = try CompanionWireMessage.encodeFrame(message)
-        } catch {
-            return
-        }
-        for conn in peerConnections.values {
-            conn.send(content: frame, completion: .contentProcessed { error in
-                if error != nil {
-                    conn.cancel()
-                }
-            })
+        guard !peerConnections.isEmpty, let body = try? CompanionWireMessage.encodeBody(message) else { return }
+        for (pid, conn) in peerConnections {
+            peerChannels[pid]?.sendApp(body) { error in
+                if error != nil { conn.cancel() }
+            }
         }
     }
 
@@ -2570,43 +3066,41 @@ final class CompanionSyncService {
         sendToMacPeer(.macPlaybackState(state))
     }
 
+    /// Only to the trusted iPhone, sealed.
     private func sendToMacPeer(_ message: CompanionWireMessage) {
-        guard let conn = clientConnection else { return }
-        let frame: Data
-        do {
-            frame = try CompanionWireMessage.encodeFrame(message)
-        } catch {
-            return
+        guard let conn = clientConnection, let channel = clientChannel,
+              let body = try? CompanionWireMessage.encodeBody(message) else { return }
+        channel.sendApp(body) { error in
+            if error != nil { conn.cancel() }
         }
-        conn.send(content: frame, completion: .contentProcessed { error in
-            if error != nil {
-                conn.cancel()
-            }
-        })
     }
 
     private func startMacBrowser() {
         if let endpoint = loopback?.senderEndpoint {
             // Tests: the sender's address is known; no Bonjour.
-            guard started else { return }
+            guard started, !loopbackAutoConnectHeld else { return }
             lastDiscoveredEndpoint = endpoint
+            lastDiscoveredFingerprint = nil  // tests: no Bonjour record, so no fingerprint to expect
             if clientConnection == nil { connectToDiscoveredEndpoint(endpoint) }
             return
         }
-        let b = NWBrowser(for: .bonjour(type: Self.bonjourType, domain: nil), using: Self.makeTCPParameters())
+        // With the TXT record: the iPhone's fingerprint, to pick the paired one before connecting.
+        let b = NWBrowser(for: .bonjourWithTXTRecord(type: Self.bonjourType, domain: nil), using: Self.makeTCPParameters())
         b.stateUpdateHandler = { [weak self] state in
             Task { @MainActor [weak self] in
                 guard let self, self.browser === b else { return }
                 switch state {
                 case .ready:
                     if !self.isConnectedToPeer && !self.clientConnectionIsActive {
-                        self.connectionStatusText = "Searching for iPhone on Wi-Fi…"
+                        self.refreshReceiverStatus()
                     }
                 case .waiting(let err):
                     if Self.isLocalNetworkDenied(error: err, unsatisfiedReason: nil) {
                         self.noteLocalNetworkBlocked(where: "browser")
                     }
-                    self.connectionStatusText = self.receiverWaitingText(fallback: "Waiting for Local Network (\(err.localizedDescription))")
+                    if !self.isConnectedToPeer && !self.clientConnectionIsActive {
+                        self.refreshReceiverStatus(self.receiverWaitingText(fallback: "Waiting for Local Network (\(err.localizedDescription))"))
+                    }
                     self.scheduleBrowserRestart()
                 case .failed(let err):
                     if Self.isLocalNetworkDenied(error: err, unsatisfiedReason: nil) {
@@ -2615,7 +3109,9 @@ final class CompanionSyncService {
                     self.browser?.cancel()
                     self.browser = nil
                     self.bonjourPeerVisible = false
-                    self.connectionStatusText = "Reconnecting local network…"
+                    if !self.isConnectedToPeer && !self.clientConnectionIsActive {
+                        self.refreshReceiverStatus("Reconnecting local network…")
+                    }
                     self.scheduleBrowserRestart()
                 default:
                     break
@@ -2674,9 +3170,10 @@ final class CompanionSyncService {
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.isReceiverRole, self.clientConnection == nil else { return }
+                if self.loopback?.senderEndpoint != nil && self.loopbackAutoConnectHeld { return }
                 if let endpoint = self.lastDiscoveredEndpoint, self.consecutiveFailedReconnects < 1 {
                     self.consecutiveFailedReconnects += 1
-                    self.connectToDiscoveredEndpoint(endpoint)
+                    self.connectToDiscoveredEndpoint(endpoint, expectedFingerprint: self.lastDiscoveredFingerprint)
                 } else {
                     self.consecutiveFailedReconnects = 0
                     self.lastDiscoveredEndpoint = nil
@@ -2691,38 +3188,116 @@ final class CompanionSyncService {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
     }
 
+    /// What one Bonjour result says about the iPhone: its name, fingerprint and whether it is Build 31 or newer.
+    nonisolated static func phoneInfo(name: String, txt: [String: String]?) -> (name: String, fingerprint: String?, outdated: Bool) {
+        let fingerprint = txt?[HiResSecure.txtFingerprintKey].flatMap { value -> String? in
+            let clean = value.lowercased()
+            return clean.count == 16 && clean.allSatisfy(\.isHexDigit) ? clean : nil
+        }
+        return (name, fingerprint, txt?[HiResSecure.txtVersionKey] == nil)
+    }
+
+    /// Build 32: the receiver's status line, from what it sees and does. The one place it is made, so no other
+    /// text ("Searching…", "Reconnecting…") can stand while an unpaired iPhone is in view and no paired one is.
+    /// `fallback` is what the caller would say about its own step (waiting, reconnecting); it is used only when it
+    /// is not misleading: when a paired iPhone is in view, or no iPhone at all.
+    nonisolated static func receiverStatusText(phones: [CompanionNearbyPhone], refused: Set<String>,
+                                               pairingWith: String?, connectedTo: String?,
+                                               fallback: String? = nil) -> String {
+        if let connectedTo { return "Connected to \(connectedTo)" }
+        if let pairingWith { return "Pairing with \(pairingWith)…" }
+        if let mine = autoConnectChoice(phones, refused: refused) {
+            return fallback ?? "Connecting to \(mine.name)…"
+        }
+        let unpaired = phones.filter { !$0.isPaired }
+        let ready = unpaired.filter { !$0.isOutdated }
+        if ready.count == 1 { return "\(ready[0].name) found. Tap Pair… to connect." }
+        if ready.count > 1 { return "iPhones found. Tap Pair… next to yours." }
+        let outdated = phones.filter(\.isOutdated)
+        if outdated.count == 1 { return "\(outdated[0].name) needs the latest Apex Hi-Res Player." }
+        if outdated.count > 1 { return "The iPhones nearby need the latest Apex Hi-Res Player." }
+        if phones.isEmpty { return fallback ?? "Searching for iPhone on Wi-Fi…" }
+        return "No paired iPhone found"
+    }
+
+    /// Receiver: sets the status line from the state now (see `receiverStatusText`).
+    private func refreshReceiverStatus(_ fallback: String? = nil) {
+        connectionStatusText = Self.receiverStatusText(
+            phones: nearbyPhones, refused: refusedPhoneFingerprints,
+            pairingWith: clientPairingMode ? clientPairingName : nil,
+            connectedTo: isConnectedToPeer ? (connectedPeerName ?? "iPhone") : nil,
+            fallback: fallback)
+    }
+
+    /// iPhone (Build 32): the header while no Mac or iPad is connected. Never "Searching": the iPhone waits to be
+    /// found. A problem the status line reports (local network, restarting) is kept.
+    nonisolated static func phoneIdleHeader(pairedCount: Int, status: String) -> (title: String, subtitle: String) {
+        let subtitle: String
+        if status != phoneReadyText {
+            subtitle = status
+        } else if pairedCount == 0 {
+            subtitle = "On the Mac or iPad, open Hi-Res Connect and tap Pair…"
+        } else {
+            subtitle = "Waiting for your paired Mac or iPad. Open Apex Hi-Res Player on it."
+        }
+        return ("Ready to Connect", subtitle)
+    }
+
+    nonisolated static let phoneReadyText = "Ready for Mac / iPad"
+
+    /// The iPhone to connect to by itself: the first in the usual order that is paired here and has not turned
+    /// this device away. Never an unknown iPhone, even when it sorts first.
+    nonisolated static func autoConnectChoice(_ phones: [CompanionNearbyPhone], refused: Set<String>) -> CompanionNearbyPhone? {
+        phones.first { phone in
+            guard phone.isPaired, !phone.isOutdated, let fingerprint = phone.fingerprint else { return false }
+            return !refused.contains(fingerprint)
+        }
+    }
+
     private func handleBrowseResults(_ results: Set<NWBrowser.Result>) {
         let sorted = results.sorted { a, b in
             String(describing: a.endpoint) < String(describing: b.endpoint)
         }
+        var phones: [CompanionNearbyPhone] = []
+        var endpoints: [String: NWEndpoint] = [:]
+        for result in sorted {
+            var serviceName = "iPhone"
+            if case let .service(name, _, _, _) = result.endpoint { serviceName = name }
+            var txt: [String: String]?
+            if case let .bonjour(record) = result.metadata { txt = record.dictionary }
+            let info = Self.phoneInfo(name: serviceName, txt: txt)
+            let id = String(describing: result.endpoint)
+            endpoints[id] = result.endpoint
+            let paired = info.fingerprint.map { trustStore.trustedDevice(fingerprint: $0) != nil } ?? false
+            phones.append(CompanionNearbyPhone(id: id, name: info.name, fingerprint: info.fingerprint,
+                                               isOutdated: info.outdated, isPaired: paired))
+        }
+        browseEndpoints = endpoints
+        if phones != nearbyPhones { nearbyPhones = phones }
         bonjourPeerVisible = !sorted.isEmpty
-        guard let first = sorted.first else {
+        guard let choice = Self.autoConnectChoice(phones, refused: refusedPhoneFingerprints),
+              let endpoint = endpoints[choice.id] else {
+            if sorted.isEmpty { clearLocalNetworkNoticeForGonePeer() }
             lastDiscoveredEndpoint = nil
-            clearLocalNetworkNoticeForGonePeer()
-            if clientConnection != nil && Self.shouldCancelConnectionOnEmptyBrowseResults(hasActiveOrConnectingSocket: true) {
-                waitingWatchdogWork?.cancel()
-                clientConnection?.cancel()
-                clientConnection = nil
-                clientEndpoint = nil
-                clientConnectionIsActive = false
-                resetMacClientState()
-            }
             if clientConnection == nil {
                 consecutiveFailedReconnects = 0
-                connectionStatusText = "Searching for iPhone on Wi-Fi…"
-                scheduleBrowserRestart()
+                refreshReceiverStatus()
+                if sorted.isEmpty { scheduleBrowserRestart() }
             }
             return
         }
         browserRestartWork?.cancel()
         browserRestartWork = nil
-        if lastDiscoveredEndpoint != first.endpoint {
+        if lastDiscoveredEndpoint != endpoint {
             consecutiveFailedReconnects = 0
         }
-        lastDiscoveredEndpoint = first.endpoint
-        // A different first endpoint (another interface, a second address) never replaces a healthy connection.
+        lastDiscoveredEndpoint = endpoint
+        lastDiscoveredFingerprint = choice.fingerprint
+        // A different first endpoint (another interface, a second address) never replaces a healthy connection,
+        // nor a pairing the person started.
+        guard clientPairingMode == false else { return }
         guard Self.shouldReplaceClientConnection(
-            sameEndpoint: clientEndpoint == first.endpoint,
+            sameEndpoint: clientEndpoint == endpoint,
             hasConnection: clientConnection != nil,
             connectionIsActive: clientConnectionIsActive,
             isConnected: isConnectedToPeer,
@@ -2730,17 +3305,35 @@ final class CompanionSyncService {
             nowEpoch: Date().timeIntervalSince1970,
             heartbeatSeconds: Self.heartbeatTimeoutSeconds
         ) else { return }
-        connectToDiscoveredEndpoint(first.endpoint)
+        connectToDiscoveredEndpoint(endpoint, expectedFingerprint: choice.fingerprint)
     }
 
-    private func connectToDiscoveredEndpoint(_ endpoint: NWEndpoint) {
+    /// Receiver: connects to an iPhone. `.reconnect` (by itself) only to a paired one; `.pair` only when the
+    /// person tapped Pair… for it.
+    private func connectToDiscoveredEndpoint(_ endpoint: NWEndpoint, mode: CompanionSecureChannel.Mode = .reconnect,
+                                             expectedFingerprint: String? = nil) {
         browserRestartWork?.cancel()
         browserRestartWork = nil
         reconnectWork?.cancel()
         waitingWatchdogWork?.cancel()
+        clientHandshakeWork?.cancel()
+        clientChannel?.close()
+        clientChannel = nil
         clientConnection?.cancel()
         clientEndpoint = endpoint
         clientConnectionIsActive = true
+        clientPairingMode = mode == .pair
+        guard let key = try? trustStore.identityKey() else {
+            companionConnectLog.notice("connect: identity not readable yet, trying again later")
+            clientConnectionIsActive = false
+            if mode == .pair {
+                clientPairingMode = false
+                endPairingStart()
+                pairingNotice = "This device's pairing key isn't ready yet. Try Pair… again in a moment."
+            }
+            scheduleReceiverReconnect()
+            return
+        }
 
         let peerLabel: String
         if case let .service(name, _, _, _) = endpoint {
@@ -2749,11 +3342,20 @@ final class CompanionSyncService {
             peerLabel = "iPhone"
         }
 
-        connectionStatusText = "Connecting to \(peerLabel)…"
+        refreshReceiverStatus("Connecting to \(peerLabel)…")
         let params = Self.makeTCPParameters()
         if loopback != nil { params.requiredInterfaceType = .loopback }  // tests only
         let conn = NWConnection(to: endpoint, using: params)
+        let store = trustStore
+        let channel = CompanionSecureChannel(
+            role: .initiator, mode: mode, identity: key, name: myName, kind: myKind, receiverID: myReceiverID,
+            expectedPeerKey: Self.expectedPeerKey(mode: mode, fingerprint: expectedFingerprint, store: store),
+            isTrusted: { store.isTrusted($0) },
+            transport: { data, done in
+                conn.send(content: data, completion: .contentProcessed { error in done(error) })
+            })
         clientConnection = conn
+        clientChannel = channel
         stopLocalNetworkCheck()
 
         #if targetEnvironment(macCatalyst)
@@ -2773,13 +3375,13 @@ final class CompanionSyncService {
                 if state != .preparing { self.stopLocalNetworkCheck() }
                 switch state {
                 case .preparing:
-                    self.connectionStatusText = "Connecting to \(peerLabel)…"
+                    self.refreshReceiverStatus("Connecting to \(peerLabel)…")
                     self.startLocalNetworkCheck(for: conn)
                 case .waiting(let err):
                     if Self.isLocalNetworkDenied(error: err, unsatisfiedReason: conn.currentPath?.unsatisfiedReason) {
                         self.noteLocalNetworkBlocked(where: "connection")
                     }
-                    self.connectionStatusText = self.receiverWaitingText(fallback: "Waiting for \(peerLabel) (\(err.localizedDescription))")
+                    self.refreshReceiverStatus(self.receiverWaitingText(fallback: "Waiting for \(peerLabel) (\(err.localizedDescription))"))
                     self.waitingWatchdogWork?.cancel()
                     let watchdog = DispatchWorkItem { [weak self] in
                         Task { @MainActor [weak self] in
@@ -2791,31 +3393,30 @@ final class CompanionSyncService {
                     self.waitingWatchdogWork = watchdog
                     DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: watchdog)
                 case .ready:
+                    // The network allowed the connection; the iPhone is trusted only after the handshake.
                     self.waitingWatchdogWork?.cancel()
-                    self.cancelOrphanDirectPlaybackStopTimer()
-                    self.consecutiveFailedReconnects = 0
-                    self.isConnectedToPeer = true
                     self.connectedSinceLaunch = true
                     self.localNetworkBlocked = false
                     self.localNetworkBlockedByBrowser = false
                     self.localNetworkMaybeBlocked = false
-                    self.lastServerActivityEpoch = Date().timeIntervalSince1970
-                    self.ensureReceiverLivenessTimer()
-                    self.connectedPeerName = peerLabel
-                    self.connectionStatusText = "Connected to \(peerLabel)"
-                    companionConnectLog.info("connect: connected to iPhone (playing here: \(self.player?.isPlayingDirectRemote == true, privacy: .public))")
-                    self.sendToMacPeer(self.myHello)
-                    self.sendReceiverRouteInfo()
-                    if let player = self.player, player.isPlayingDirectRemote {
-                        self.sendMacPlaybackState(from: player)
-                    }
-                    // The song ended while the iPhone was away: tell it now, so it moves on.
-                    if let finished = self.pendingFinishedStreamID {
-                        self.pendingFinishedStreamID = nil
-                        self.sendRemoteCommand(.directTrackFinished(finished))
-                    }
+                    channel.start()
+                    self.armClientHandshakeTimeout(seconds: HiResSecure.handshakeSeconds, for: conn)
                 case .failed, .cancelled:
                     let hadReachedReady = self.isConnectedToPeer
+                    self.clientHandshakeWork?.cancel()
+                    channel.close()
+                    self.clientChannel = nil
+                    let wasPairing = self.clientPairingMode
+                    self.clientPairingMode = false
+                    if wasPairing, self.pairingPrompt?.connectionID == "iphone" {
+                        self.pairingPrompt = nil
+                        if self.pairingNotice == nil { self.pairingNotice = "Pairing stopped: the connection closed." }
+                    }
+                    // Build 32: a Pair… tap whose connection ended before any answer says so (it used to end quietly).
+                    if wasPairing, self.pairingStartPhoneID != nil {
+                        if self.pairingNotice == nil { self.pairingNotice = Self.pairingNoAnswerText(phoneName: self.clientPairingName) }
+                        self.endPairingStart()
+                    }
                     let failure: NWError? = { if case .failed(let e) = state { return e } else { return nil } }()
                     let denied = Self.isLocalNetworkDenied(error: failure, unsatisfiedReason: conn.currentPath?.unsatisfiedReason)
                     if denied { self.noteLocalNetworkBlocked(where: "connection") }
@@ -2827,7 +3428,7 @@ final class CompanionSyncService {
                         self.consecutiveFailedReconnects += 1
                     }
                     self.resetMacClientState()
-                    self.connectionStatusText = self.receiverWaitingText(fallback: "Reconnecting to \(peerLabel)…")
+                    self.refreshReceiverStatus(self.receiverWaitingText(fallback: "Reconnecting to \(peerLabel)…"))
                     self.scheduleReceiverReconnect()
                 default:
                     break
@@ -2835,7 +3436,139 @@ final class CompanionSyncService {
             }
         }
         conn.start(queue: netQueue)
-        receiveLoop(on: conn, buffer: Data(), isMacClient: true, peerID: nil)
+        receiveLoop(on: conn, channel: channel, isMacClient: true, peerID: nil)
+    }
+
+    /// The iPhone key a connection must meet: on a reconnect to a chosen paired iPhone, its key; never when pairing
+    /// (the person compares the code instead), and none without a fingerprint (the trust check still applies).
+    nonisolated static func expectedPeerKey(mode: CompanionSecureChannel.Mode, fingerprint: String?,
+                                            store: CompanionTrustStore) -> Data? {
+        guard mode == .reconnect, let fingerprint else { return nil }
+        return store.trustedDevice(fingerprint: fingerprint)?.publicKey
+    }
+
+    /// Receiver: the handshake (or the pairing) must end in time, or the connection is closed.
+    private func armClientHandshakeTimeout(seconds: Double, for conn: NWConnection) {
+        clientHandshakeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.clientConnection === conn, self.clientChannel?.isEstablished != true else { return }
+                companionConnectLog.notice("timeout: handshake or pairing with the iPhone not finished in time")
+                if self.pairingPrompt != nil {
+                    self.pairingPrompt = nil
+                    self.pairingNotice = "Pairing timed out. Try again."
+                    self.clientChannel?.declinePairing()
+                }
+                conn.cancel()
+            }
+        }
+        clientHandshakeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    /// Receiver: a handshake step with the iPhone.
+    private func handleReceiverChannelEvent(_ event: CompanionSecureChannel.Event, conn: NWConnection) {
+        guard let channel = clientChannel else { return }
+        switch event {
+        case .established(let identity, let newlyPaired):
+            clientHandshakeWork?.cancel()
+            endPairingStart()
+            if newlyPaired { completePairing(identity, peerID: "iphone") }
+            clientPairingMode = false
+            refusedPhoneFingerprints.remove(identity.fingerprint)
+            receiverLinkTrusted(identity)
+        case .pairingCode(let code, let identity):
+            endPairingStart()
+            pairingNotice = nil
+            pairingPrompt = CompanionPairingPrompt(connectionID: "iphone", name: identity.name, kind: identity.kind, code: code)
+            armClientHandshakeTimeout(seconds: HiResSecure.pairingSeconds, for: conn)
+        case .peerConfirmedPairing:
+            if pairingPrompt?.connectionID == "iphone" { pairingPrompt?.peerConfirmed = true }
+        case .refused(let verdict):
+            endPairingStart()
+            let name = channel.peerIdentity?.name ?? "The iPhone"
+            pairingNotice = Self.refusalText(verdict, phoneName: name)
+            if verdict == .unknown, let fingerprint = channel.peerIdentity?.fingerprint {
+                // It no longer knows this device: not again by itself, and no music from it plays on.
+                refusedPhoneFingerprints.insert(fingerprint)
+                // Its signed answer: it removed this device, so it goes from this side's Paired Devices too, and
+                // Pair… shows next to it again.
+                if trustStore.trustedDevice(fingerprint: fingerprint) != nil {
+                    trustStore.remove(fingerprint: fingerprint)
+                    pairedDevices = trustStore.trustedDevices
+                    nearbyPhones = nearbyPhones.map { phone in
+                        var p = phone
+                        if p.fingerprint == fingerprint { p.isPaired = false }
+                        return p
+                    }
+                }
+                if player?.isPlayingDirectRemote == true {
+                    directRemoteTrackHash = nil
+                    player?.stopDirectRemotePlayback()
+                    BackgroundStandbyAudio.shared.setRemoteReceivingSessionActive(false)
+                }
+            }
+            if loopback != nil { loopbackAutoConnectHeld = true }
+            // Not straight back to the same iPhone: only Bonjour, which skips the ones that turned us away.
+            lastDiscoveredEndpoint = nil
+        case .declined:
+            endPairingStart()
+            pairingPrompt = nil
+            pairingNotice = "\(channel.peerIdentity?.name ?? "The iPhone") didn't pair."
+        case .oldPeer:
+            endPairingStart()
+            let name: String = {
+                if case let .service(n, _, _, _)? = clientEndpoint { return n }
+                return "This iPhone"
+            }()
+            pairingNotice = Self.outdatedText(name: name, otherIsPhone: true)
+            if loopback != nil { loopbackAutoConnectHeld = true }
+            lastDiscoveredEndpoint = nil
+            if let id = clientEndpoint.map({ String(describing: $0) }),
+               let fingerprint = nearbyPhones.first(where: { $0.id == id })?.fingerprint {
+                refusedPhoneFingerprints.insert(fingerprint)
+            }
+        case .closed(let reason):
+            companionConnectLog.notice("drop: secure link with the iPhone: \(reason, privacy: .public)")
+        case .peerIdentified:
+            break
+        }
+    }
+
+    /// Text for an iPhone that said no.
+    nonisolated static func refusalText(_ verdict: CompanionSecureChannel.Verdict, phoneName: String) -> String {
+        switch verdict {
+        case .unknown:
+            return "\(phoneName) doesn't know this device any more. To connect again, open Hi-Res Connect on the iPhone and tap Pair… here."
+        case .notOpen:
+            return "Open Hi-Res Connect on \(phoneName) first, then tap Pair… again."
+        case .busy:
+            return "\(phoneName) is pairing with another device. Try again in a minute."
+        case .accepted, .pairing:
+            return ""
+        }
+    }
+
+    /// Receiver: the iPhone is trusted; everything a connection did before Build 31 starts now.
+    private func receiverLinkTrusted(_ identity: CompanionSecureChannel.PeerIdentity) {
+        cancelOrphanDirectPlaybackStopTimer()
+        consecutiveFailedReconnects = 0
+        isConnectedToPeer = true
+        lastServerActivityEpoch = Date().timeIntervalSince1970
+        ensureReceiverLivenessTimer()
+        connectedPeerName = identity.name
+        connectionStatusText = "Connected to \(identity.name)"
+        companionConnectLog.info("connect: connected to iPhone \(identity.fingerprint.prefix(8), privacy: .public) (playing here: \(self.player?.isPlayingDirectRemote == true, privacy: .public))")
+        sendToMacPeer(myHello)
+        sendReceiverRouteInfo()
+        if let player, player.isPlayingDirectRemote {
+            sendMacPlaybackState(from: player)
+        }
+        // The song ended while the iPhone was away: tell it now, so it moves on.
+        if let finished = pendingFinishedStreamID {
+            pendingFinishedStreamID = nil
+            sendRemoteCommand(.directTrackFinished(finished))
+        }
     }
 
     private func resetMacClientState(stopDirectPlayback: Bool = false) {
@@ -3001,38 +3734,48 @@ final class CompanionSyncService {
 
     // MARK: - Shared Async Frame Reader
 
-    private nonisolated func receiveLoop(on conn: NWConnection, buffer: Data, isMacClient: Bool, peerID: String?) {
+    /// Reads the connection through its secure channel (decrypting here, off the main thread), then hands the
+    /// handshake events and the app frames to the main thread in order.
+    private nonisolated func receiveLoop(on conn: NWConnection, channel: CompanionSecureChannel, isMacClient: Bool, peerID: String?) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 131_072) { [weak self] content, _, isComplete, error in
-            var nextBuf = buffer
-            var frames: [CompanionWireFrame] = []
-            var corrupt = false
+            var items: [CompanionSecureChannel.Item] = []
             if let content, !content.isEmpty {
-                nextBuf.append(content)
-                frames = CompanionWireMessage.extractWireFrames(from: &nextBuf, corrupt: &corrupt)
+                items = channel.ingest(content)
             }
-            let finished = isComplete || error != nil || corrupt
+            let failed = items.contains { if case .event(.closed) = $0 { return true } else { return false } }
+            let finished = isComplete || error != nil || failed
             if finished { conn.cancel() }
-            guard !frames.isEmpty else {
-                if !finished { self?.receiveLoop(on: conn, buffer: nextBuf, isMacClient: isMacClient, peerID: peerID) }
+            guard !items.isEmpty else {
+                if !finished { self?.receiveLoop(on: conn, channel: channel, isMacClient: isMacClient, peerID: peerID) }
                 return
             }
             // DispatchQueue.main keeps batches in arrival order (separate Tasks are not guaranteed FIFO).
-            DispatchQueue.main.async { [weak self, frames, nextBuf] in
+            DispatchQueue.main.async { [weak self, items] in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     if isMacClient {
                         guard self.clientConnection === conn else { return }
                     } else if let peerID {
-                        guard self.peerConnections[peerID] === conn else { return }
+                        guard self.peerConnections[peerID] === conn || self.pendingPeers[peerID]?.connection === conn else { return }
                     }
-                    for frame in frames {
-                        self.handleIncomingFrame(frame, isMacClient: isMacClient, peerID: peerID)
+                    for item in items {
+                        switch item {
+                        case .event(let event):
+                            if isMacClient {
+                                self.handleReceiverChannelEvent(event, conn: conn)
+                            } else if let peerID {
+                                self.handlePhoneChannelEvent(event, peerID: peerID)
+                            }
+                        case .frame(let frame):
+                            // The channel gives frames only once the link is trusted.
+                            self.handleIncomingFrame(frame, isMacClient: isMacClient, peerID: peerID)
+                        }
                     }
                 }
                 guard !finished else { return }
                 // Backpressure: read the next piece only after this batch's disk writes are done.
                 CompanionSyncService.receiveIOQueue.async { [weak self] in
-                    self?.receiveLoop(on: conn, buffer: nextBuf, isMacClient: isMacClient, peerID: peerID)
+                    self?.receiveLoop(on: conn, channel: channel, isMacClient: isMacClient, peerID: peerID)
                 }
             }
         }
@@ -3415,6 +4158,17 @@ final class CompanionSyncService {
             player?.errorMessage = "Couldn't prepare Hi-Res Connect cache on \(self.myName): \(error.localizedDescription)"
             return
         }
+        // Only a music file of a size that fits: anything else is turned down before a byte is written.
+        let free = (try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage
+        if let refusal = Self.incomingOfferRefusal(fileExtension: offer.fileExtension, fileSize: offer.fileSize,
+                                                    freeBytes: free) {
+            companionConnectLog.notice("receive: offer refused (\(refusal, privacy: .public))")
+            refuseIncomingOffer(offer.streamID, message: refusal == "space"
+                ? "Not enough free space on \(self.myName) for this song."
+                : "\(self.myName) can't receive this file.")
+            return
+        }
         BackgroundStandbyAudio.shared.setRemoteReceivingSessionActive(true)
         pruneDirectCacheDirectory(keepingCurrentFile: player?.current?.track.url.lastPathComponent)
 
@@ -3433,7 +4187,7 @@ final class CompanionSyncService {
             cachedFilesByKey.removeValue(forKey: offer.cacheKey)
         }
 
-        let safeExt = offer.fileExtension.isEmpty ? "flac" : offer.fileExtension
+        let safeExt = offer.fileExtension.lowercased()
         let fileName = "\(cacheFilePrefix)\(offer.streamID.uuidString).\(safeExt)"
         let fileURL = dir.appendingPathComponent(fileName)
         FileManager.default.createFile(atPath: fileURL.path, contents: nil)
@@ -3451,11 +4205,43 @@ final class CompanionSyncService {
         }
     }
 
+    /// Space kept free when a song is received.
+    nonisolated static let receiveFreeSpaceMarginBytes: Int64 = 256 * 1024 * 1024
+
+    /// Why an offered file is not taken ("type", "size", "space"), or nil to take it: a known music extension of
+    /// letters and digits only, a size above 0 that leaves the margin free.
+    nonisolated static func incomingOfferRefusal(fileExtension: String, fileSize: Int64, freeBytes: Int64?) -> String? {
+        let ext = fileExtension.lowercased()
+        guard !ext.isEmpty, ext.count <= 8,
+              ext.unicodeScalars.allSatisfy({ ("a"..."z").contains($0) || ("0"..."9").contains($0) }),
+              LibraryStore.supportedExtensions.contains(ext) else { return "type" }
+        guard fileSize > 0 else { return "size" }
+        if let freeBytes, fileSize > freeBytes - receiveFreeSpaceMarginBytes { return "space" }
+        return nil
+    }
+
+    /// Turns an offer down: the iPhone stops sending and takes this device out of the group.
+    private func refuseIncomingOffer(_ streamID: UUID, message: String) {
+        sendToMacPeer(.directStreamSkipUpload(streamID))
+        sendRemoteCommand(.leaveDirectHiRes)
+        if player?.isPlayingDirectRemote != true {
+            BackgroundStandbyAudio.shared.setRemoteReceivingSessionActive(false)
+        }
+        player?.errorMessage = message
+    }
+
     /// One serial queue for the receiver's file writes, so the main thread never waits on the disk.
     nonisolated static let receiveIOQueue = DispatchQueue(label: "HiResConnect.receiveIO", qos: .userInitiated)
 
     private func appendIncomingAudioChunk(streamID: UUID, data: Data) {
         guard var transfer = incomingTransfer, transfer.offer.streamID == streamID else { return }
+        // Never more than the offer said: the partial file goes, and the iPhone stops sending.
+        guard transfer.bytesWritten + Int64(data.count) <= transfer.offer.fileSize else {
+            companionConnectLog.notice("receive: more bytes than offered, file dropped")
+            abortIncomingDirectTransfer()
+            refuseIncomingOffer(streamID, message: "The Hi-Res file from the iPhone was larger than announced, so it was not kept.")
+            return
+        }
         let handle = transfer.handle
         Self.receiveIOQueue.async { [weak self] in
             do {
@@ -3604,5 +4390,787 @@ final class CompanionSyncService {
         for (idx, url) in sorted.enumerated() where idx >= 2 && url.lastPathComponent != activeName {
             try? FileManager.default.removeItem(at: url)
         }
+    }
+}
+
+// MARK: - Build 31: Hi-Res Connect pairing and encryption
+
+/// Hi-Res Connect's protocol constants. Every hash, key and signature is made with its own label, so a value made
+/// for one purpose can never be taken for another, and a later protocol version can never be mixed with this one.
+enum HiResSecure {
+    static let version: UInt8 = 1
+    static let magic: [UInt8] = Array("HRC".utf8)
+    static let label = "Apex Hi-Res Connect v1"
+    static let commitmentLabel = label + " commitment"
+    static let transcriptLabel = label + " transcript"
+    static let keyInitiatorLabel = label + " key initiator to responder"
+    static let keyResponderLabel = label + " key responder to initiator"
+    static let identityInitiatorLabel = label + " identity initiator"
+    static let identityResponderLabel = label + " identity responder"
+    static let codeLabel = label + " pairing code"
+    static let fingerprintLabel = label + " fingerprint"
+
+    /// Plain handshake messages (37 and 69 bytes); anything bigger before the keys is refused.
+    static let maxHandshakeBody = 256
+    /// Sealed messages before the link is trusted (identity, verdict, confirm).
+    static let maxControlBody = 8_192
+    /// Sealed app messages: the old 4 MB frame limit plus the 16-byte tag.
+    static let maxRecordBody = 4_000_016
+    /// Time for the handshake, from the connection being up to the link being trusted (or a code shown).
+    static let handshakeSeconds: Double = 10
+    /// Time both people have to compare the code and confirm.
+    static let pairingSeconds: Double = 60
+    /// iPhone: connections still in their handshake at once; more are closed straight away.
+    static let maxPendingConnections = 8
+    /// iPhone: connections from older apps held open (quiet) at once, and for how long.
+    static let maxHeldOldConnections = 4
+    static let oldPeerHoldSeconds: Double = 60
+
+    /// Bonjour TXT keys: the identity's fingerprint, and the protocol version (missing = Build 30 or older).
+    static let txtFingerprintKey = "fp"
+    static let txtVersionKey = "hrc"
+
+    /// 16 hex digits naming an identity key (what the iPhone shows in Bonjour, and how a device is listed).
+    static func fingerprint(of publicKey: Data) -> String {
+        var hasher = SHA256()
+        hasher.update(data: Data(fingerprintLabel.utf8))
+        hasher.update(data: publicKey)
+        return hasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func commitment(ephemeral: Data, nonce: Data) -> Data {
+        var hasher = SHA256()
+        hasher.update(data: Data(commitmentLabel.utf8))
+        hasher.update(data: ephemeral)
+        hasher.update(data: nonce)
+        return Data(hasher.finalize())
+    }
+
+    static func transcriptHash(m1: Data, m2: Data, m3: Data) -> Data {
+        var hasher = SHA256()
+        hasher.update(data: Data(transcriptLabel.utf8))
+        for message in [m1, m2, m3] {
+            var length = UInt32(message.count).bigEndian
+            hasher.update(data: Data(bytes: &length, count: 4))
+            hasher.update(data: message)
+        }
+        return Data(hasher.finalize())
+    }
+
+    /// The 6 digits both screens show: from the handshake (M1–M3) only, so a device in the middle (which has to run
+    /// two handshakes of its own) gets different codes on the two sides, and can't steer them: the commitment fixes
+    /// its share before it sees the other side's.
+    /// Never add the identity keys (or anything else sent after M3) here: a device in the middle could then try
+    /// about a million new keys until both screens show the same digits. The identities are bound to the same
+    /// handshake by their signatures instead.
+    static func pairingCode(transcript: Data) -> String {
+        var hasher = SHA256()
+        hasher.update(data: Data(codeLabel.utf8))
+        hasher.update(data: transcript)
+        let value = hasher.finalize().prefix(8).reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+        return String(format: "%06d", Int(value % 1_000_000))
+    }
+
+    /// What an identity signature covers: its role, the handshake, the key and every field sent with it.
+    static func identitySignedData(label: String, transcript: Data, publicKey: Data, name: String,
+                                   kind: CompanionDeviceKind, receiverID: String?, choice: String) -> Data {
+        var data = Data(label.utf8)
+        data.append(0)
+        data.append(transcript)
+        data.append(publicKey)
+        for field in [name, kind.rawValue, receiverID ?? "", choice] {
+            let bytes = Data(field.utf8)
+            var length = UInt16(min(bytes.count, Int(UInt16.max))).bigEndian
+            data.append(Data(bytes: &length, count: 2))
+            data.append(bytes.prefix(Int(UInt16.max)))
+        }
+        return data
+    }
+
+    /// One direction's key, from the X25519 secret with the handshake as salt.
+    static func directionKey(_ secret: SharedSecret, transcript: Data, label: String) -> SymmetricKey {
+        secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: transcript, sharedInfo: Data(label.utf8), outputByteCount: 32)
+    }
+
+    /// 12-byte nonce: 4 zero bytes and the 8-byte counter. Each direction has its own key, so the same
+    /// counter in the two directions never meets the same key.
+    static func nonce(_ counter: UInt64) -> ChaChaPoly.Nonce {
+        var be = counter.bigEndian
+        var bytes = Data(count: 4)
+        bytes.append(Data(bytes: &be, count: 8))
+        return try! ChaChaPoly.Nonce(data: bytes)
+    }
+
+    static func handshakeBody(type: UInt8, payload: Data) -> Data {
+        var body = Data(magic)
+        body.append(version)
+        body.append(type)
+        body.append(payload)
+        return body
+    }
+
+    static func frame(_ body: Data) -> Data {
+        var length = UInt32(body.count).bigEndian
+        var frame = Data(capacity: 4 + body.count)
+        frame.append(Data(bytes: &length, count: 4))
+        frame.append(body)
+        return frame
+    }
+}
+
+/// A device that may connect without asking: its identity key, and what it said it was when it was paired.
+struct CompanionTrustedDevice: Codable, Equatable, Identifiable, Sendable {
+    var publicKey: Data
+    var name: String
+    var kind: CompanionDeviceKind
+    var receiverID: String?
+    var pairedAt: Date
+
+    var id: String { fingerprint }
+    var fingerprint: String { HiResSecure.fingerprint(of: publicKey) }
+
+    var symbolName: String {
+        switch kind {
+        case .mac: return "desktopcomputer"
+        case .ipad: return "ipad"
+        case .iphone: return "iphone"
+        }
+    }
+}
+
+/// This device's long-term identity (an Ed25519 key) and the devices it trusts. Kept in a private folder in
+/// Application Support, readable after the first unlock, left out of iCloud and computer backups and out of the
+/// app's own .hiresbackup (which only takes the stores it names). Settings' reset does not touch it.
+final class CompanionTrustStore: @unchecked Sendable {
+    enum Problem: Error { case unavailable }
+
+    static let shared = CompanionTrustStore(directory: defaultDirectory)
+
+    static var defaultDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Hi-Res Connect Keys", isDirectory: true)
+    }
+
+    let directory: URL
+    private let lock = NSLock()
+    private var key: Curve25519.Signing.PrivateKey?
+    private var devices: [CompanionTrustedDevice]?
+    /// Build 32: files written before (Build 31) are made owner-only once, when the key is first read.
+    private var permissionsChecked = false
+
+    /// Owner only: the folder 0700, its files 0600.
+    static let folderPermissions: Int16 = 0o700
+    static let filePermissions: Int16 = 0o600
+
+    private var keyURL: URL { directory.appendingPathComponent("identity.key") }
+    private var devicesURL: URL { directory.appendingPathComponent("trusted-devices.json") }
+
+    init(directory: URL) {
+        self.directory = directory
+    }
+
+    /// This device's key: made once, then read. Throws when the file is there but can't be read yet (before
+    /// the first unlock): a new key would lose every pairing, so the caller tries again later instead.
+    func identityKey() throws -> Curve25519.Signing.PrivateKey {
+        try lock.withLock {
+            if let key { return key }
+            let fm = FileManager.default
+            if fm.fileExists(atPath: keyURL.path) {
+                guard let raw = try? Data(contentsOf: keyURL) else { throw Problem.unavailable }
+                if let loaded = try? Curve25519.Signing.PrivateKey(rawRepresentation: raw) {
+                    key = loaded
+                    restrictExistingFilesOnce()
+                    return loaded
+                }
+                companionConnectLog.error("pairing: identity file unreadable, making a new identity")
+            }
+            let fresh = Curve25519.Signing.PrivateKey()
+            try writePrivate(fresh.rawRepresentation, to: keyURL)
+            key = fresh
+            return fresh
+        }
+    }
+
+    var identityPublicKey: Data? { (try? identityKey())?.publicKey.rawRepresentation }
+
+    var fingerprint: String? { identityPublicKey.map(HiResSecure.fingerprint(of:)) }
+
+    var trustedDevices: [CompanionTrustedDevice] {
+        lock.withLock { loadedDevices().sorted { $0.pairedAt > $1.pairedAt } }
+    }
+
+    func isTrusted(_ publicKey: Data) -> Bool {
+        lock.withLock { loadedDevices().contains { $0.publicKey == publicKey } }
+    }
+
+    func trustedDevice(fingerprint: String) -> CompanionTrustedDevice? {
+        lock.withLock { loadedDevices().first { $0.fingerprint == fingerprint } }
+    }
+
+    /// Adds or renews one device (the same key replaces its old entry).
+    func trust(_ device: CompanionTrustedDevice) {
+        lock.withLock {
+            var list = loadedDevices().filter { $0.publicKey != device.publicKey }
+            list.append(device)
+            devices = list
+            saveDevices(list)
+        }
+    }
+
+    func remove(fingerprint: String) {
+        lock.withLock {
+            let list = loadedDevices().filter { $0.fingerprint != fingerprint }
+            devices = list
+            saveDevices(list)
+        }
+    }
+
+    /// Tests: forget every device and the identity (only for a store in a test folder).
+    func eraseForTests() {
+        lock.withLock {
+            key = nil
+            devices = nil
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    private func loadedDevices() -> [CompanionTrustedDevice] {
+        if let devices { return devices }
+        let list = (try? Data(contentsOf: devicesURL)).flatMap { try? JSONDecoder().decode([CompanionTrustedDevice].self, from: $0) } ?? []
+        devices = list
+        return list
+    }
+
+    private func saveDevices(_ list: [CompanionTrustedDevice]) {
+        do {
+            try writePrivate(try JSONEncoder().encode(list), to: devicesURL)
+        } catch {
+            companionConnectLog.error("pairing: couldn't save paired devices: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Only tightens what is there: a failure is logged and changes nothing else (the key is never replaced).
+    private func restrictExistingFilesOnce() {
+        guard !permissionsChecked else { return }
+        permissionsChecked = true
+        let fm = FileManager.default
+        restrict(directory.path, to: Self.folderPermissions)
+        for url in [keyURL, devicesURL] where fm.fileExists(atPath: url.path) {
+            restrict(url.path, to: Self.filePermissions)
+        }
+    }
+
+    private func restrict(_ path: String, to permissions: Int16) {
+        do {
+            try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: permissions)], ofItemAtPath: path)
+        } catch {
+            companionConnectLog.error("pairing: couldn't make a key file owner-only: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func writePrivate(_ data: Data, to url: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        restrict(directory.path, to: Self.folderPermissions)
+        var folder = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? folder.setResourceValues(values)
+        do {
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            // Mac: no data protection classes; the file is still only in the app's own container.
+            try data.write(to: url, options: [.atomic])
+        }
+        // After the write: an atomic write makes a new file with the default permissions.
+        restrict(url.path, to: Self.filePermissions)
+        var file = url
+        try? file.setResourceValues(values)
+    }
+}
+
+/// One Hi-Res Connect link, secured. The receiver (Mac / iPad) starts; the iPhone answers.
+///
+/// 1. M1 (receiver): SHA-256 commitment to its ephemeral X25519 key and a random nonce.
+/// 2. M2 (iPhone): its ephemeral key and nonce.
+/// 3. M3 (receiver): its ephemeral key and nonce, which must match M1. The commitment keeps a device in the middle
+///    from choosing its keys after seeing the other side's, so it can't make the two 6-digit codes agree.
+/// 4. Both: X25519, then HKDF-SHA256 with the hash of M1–M3 as salt, one key per direction.
+/// 5. Sealed from here (ChaChaPoly, a counter nonce per direction): each side sends its identity key, name, kind
+///    (and receiver ID) with an Ed25519 signature over its role, the handshake hash and those fields.
+/// 6. Known on both sides: the link is trusted at once. Pairing: both show the code (made from the hash of M1–M3
+///    only, never from the identity keys of step 5), and the link is trusted only
+///    when both people confirmed it. Until then no app message is sent or taken.
+///
+/// Every sealed record is opened with the next expected counter, so a changed, repeated, reordered or oversized
+/// record fails and the connection is closed. Sealing and handing to the connection happen under one lock, so
+/// the counter order is the order on the wire, whichever thread sends.
+final class CompanionSecureChannel: @unchecked Sendable {
+    enum Role: Sendable { case initiator, responder }
+    enum Mode: String, Codable, Sendable { case reconnect, pair }
+    /// The iPhone's answer to a receiver's identity.
+    enum Verdict: String, Codable, Sendable {
+        /// Known: the link is trusted.
+        case accepted
+        /// Both screens show the code now.
+        case pairing
+        /// Not paired (any more).
+        case unknown
+        /// Pairing asked for, but Hi-Res Connect is not open on the iPhone.
+        case notOpen
+        /// Another pairing is going on.
+        case busy
+    }
+
+    struct PeerIdentity: Equatable, Sendable {
+        var publicKey: Data
+        var name: String
+        var kind: CompanionDeviceKind
+        var receiverID: String?
+        var fingerprint: String { HiResSecure.fingerprint(of: publicKey) }
+    }
+
+    enum Event: Equatable, Sendable {
+        /// The other side speaks the old plain protocol (Build 30 or older). Its name, when it said hello.
+        case oldPeer(name: String?)
+        /// iPhone: a receiver proved its identity; answer with `sendVerdict`.
+        case peerIdentified(PeerIdentity, mode: Mode)
+        /// Both: show this code and ask.
+        case pairingCode(String, PeerIdentity)
+        /// The other person confirmed the code (this side still has to).
+        case peerConfirmedPairing
+        /// The link is trusted; `newlyPaired`: store the device as trusted.
+        case established(PeerIdentity, newlyPaired: Bool)
+        /// Receiver: the iPhone said no.
+        case refused(Verdict)
+        /// The other side declined the pairing.
+        case declined
+        /// Something was wrong or the handshake ended: the caller closes the connection.
+        case closed(reason: String)
+    }
+
+    enum Item: Equatable, Sendable {
+        case event(Event)
+        case frame(CompanionWireFrame)
+    }
+
+    private enum Control: Codable {
+        case identity(IdentityPayload)
+        case ready
+        case pairConfirm
+        case pairDecline
+    }
+
+    private struct IdentityPayload: Codable {
+        var publicKey: Data
+        var name: String
+        var kind: CompanionDeviceKind
+        var receiverID: String?
+        /// Initiator: the mode it asks for. Responder: its verdict.
+        var choice: String
+        var signature: Data
+    }
+
+    private static let controlTag: UInt8 = 0x05
+
+    private enum Phase: Equatable {
+        case idle, awaitingM1, awaitingM2, awaitingM3, awaitingIdentity, deciding, awaitingVerdict, awaitingReady
+        case pairing, established, oldPeer, closed
+    }
+
+    let role: Role
+    let mode: Mode
+    private let identity: Curve25519.Signing.PrivateKey
+    private let localName: String
+    private let localKind: CompanionDeviceKind
+    private let localReceiverID: String?
+    /// Initiator: the iPhone's key must be this one (the trusted iPhone it chose by fingerprint), when given.
+    private let expectedPeerKey: Data?
+    private let isTrusted: @Sendable (Data) -> Bool
+    private let transport: @Sendable (Data, @escaping @Sendable (Error?) -> Void) -> Void
+
+    private let lock = NSLock()
+    private var phase: Phase
+    private var buffer = Data()
+    private var ephemeral = Curve25519.KeyAgreement.PrivateKey()
+    private let localNonce: Data
+    private var m1 = Data()
+    private var m2 = Data()
+    private var peerCommitment = Data()
+    private var transcript = Data()
+    private var sendKey: SymmetricKey?
+    private var receiveKey: SymmetricKey?
+    private var sendCounter: UInt64 = 0
+    private var receiveCounter: UInt64 = 0
+    private var peer: PeerIdentity?
+    private var code: String?
+    private var localConfirmed = false
+    private var peerConfirmed = false
+    private var completionReported = false
+    /// Tests: this side's next identity signature is sent with one byte changed.
+    var corruptSignatureForTests = false
+    /// Tests: sealing fails as if the key were gone, to check that a send still gets its one answer.
+    var failSealingForTests = false
+
+    /// Why a sealed send did not go out.
+    enum SendProblem: Error { case noKey, sealFailed }
+
+    init(role: Role, mode: Mode = .reconnect, identity: Curve25519.Signing.PrivateKey, name: String, kind: CompanionDeviceKind,
+         receiverID: String?, expectedPeerKey: Data? = nil, isTrusted: @escaping @Sendable (Data) -> Bool,
+         transport: @escaping @Sendable (Data, @escaping @Sendable (Error?) -> Void) -> Void) {
+        self.role = role
+        self.mode = mode
+        self.identity = identity
+        self.localName = String(name.prefix(80))
+        self.localKind = kind
+        self.localReceiverID = receiverID
+        self.expectedPeerKey = expectedPeerKey
+        self.isTrusted = isTrusted
+        self.transport = transport
+        self.localNonce = Self.randomBytes(32)
+        self.phase = role == .responder ? .awaitingM1 : .idle
+    }
+
+    var isEstablished: Bool { lock.withLock { phase == .established } }
+    var isOldPeer: Bool { lock.withLock { phase == .oldPeer } }
+    var peerIdentity: PeerIdentity? { lock.withLock { peer } }
+    var pairingCode: String? { lock.withLock { code } }
+
+    /// Initiator: sends M1 (once the connection is up).
+    func start() {
+        lock.withLock {
+            guard role == .initiator, phase == .idle else { return }
+            let commitment = HiResSecure.commitment(ephemeral: ephemeral.publicKey.rawRepresentation, nonce: localNonce)
+            m1 = HiResSecure.handshakeBody(type: 1, payload: commitment)
+            phase = .awaitingM2
+            sendPlain(m1)
+        }
+    }
+
+    /// Bytes from the connection, in order, from one receive loop at a time. Returns what they held: handshake
+    /// events and, once trusted, app frames, in order. After a `.closed` event nothing more is taken.
+    func ingest(_ data: Data) -> [Item] {
+        lock.withLock {
+            var items: [Item] = []
+            guard phase != .closed else { return items }
+            if phase == .oldPeer { return items }   // held quietly; nothing is read from it
+            buffer.append(data)
+            while phase != .closed && phase != .oldPeer {
+                if phase == .awaitingM1 || phase == .awaitingM2 || phase == .idle, let old = detectOldPeer() {
+                    phase = .oldPeer
+                    buffer.removeAll()
+                    items.append(.event(.oldPeer(name: old)))
+                    if role == .initiator { fail("older iPhone", into: &items) }
+                    break
+                }
+                guard buffer.count >= 4 else { break }
+                let length = Int(buffer.prefix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
+                let limit: Int
+                switch phase {
+                case .idle, .awaitingM1, .awaitingM2, .awaitingM3: limit = HiResSecure.maxHandshakeBody
+                case .established: limit = HiResSecure.maxRecordBody
+                default: limit = HiResSecure.maxControlBody
+                }
+                guard length > 0, length <= limit else {
+                    fail("record size \(length) not allowed now", into: &items)
+                    break
+                }
+                guard buffer.count >= 4 + length else { break }
+                let header = Data(buffer.prefix(4))
+                let body = Data(buffer[(buffer.startIndex + 4)..<(buffer.startIndex + 4 + length)])
+                buffer.removeSubrange(buffer.startIndex..<(buffer.startIndex + 4 + length))
+                handleRecord(body, header: header, into: &items)
+            }
+            return items
+        }
+    }
+
+    /// iPhone: its answer to the receiver's identity. `.pairing` returns the code to show.
+    @discardableResult
+    func sendVerdict(_ verdict: Verdict) -> String? {
+        lock.withLock {
+            guard role == .responder, phase == .deciding, peer != nil else { return nil }
+            sendIdentity(choice: verdict.rawValue)
+            switch verdict {
+            case .accepted:
+                phase = .awaitingReady
+                return nil
+            case .pairing:
+                phase = .pairing
+                let pairing = HiResSecure.pairingCode(transcript: transcript)
+                code = pairing
+                return pairing
+            case .unknown, .notOpen, .busy:
+                phase = .closed
+                return nil
+            }
+        }
+    }
+
+    /// This person confirmed the code. Returns the peer when the link is trusted now (the other one confirmed first).
+    func confirmPairing() -> PeerIdentity? {
+        lock.withLock {
+            guard phase == .pairing, !localConfirmed else { return nil }
+            localConfirmed = true
+            sendControl(.pairConfirm)
+            return completeIfBothConfirmed()
+        }
+    }
+
+    func declinePairing() {
+        lock.withLock {
+            guard phase == .pairing else { return }
+            sendControl(.pairDecline)
+            phase = .closed
+        }
+    }
+
+    /// Ends the channel: nothing more is sent or taken.
+    func close() {
+        lock.withLock { phase = .closed }
+    }
+
+    /// Seals one app message (a JSON body or an audio chunk body) and hands it to the connection, in the order
+    /// of the calls. False (nothing sent) until the link is trusted.
+    @discardableResult
+    func sendApp(_ body: Data, completion: @escaping @Sendable (Error?) -> Void = { _ in }) -> Bool {
+        lock.withLock {
+            guard phase == .established else { return false }
+            sealAndSend(body, completion: completion)
+            return true
+        }
+    }
+
+    // MARK: Internals (under `lock`)
+
+    private static func randomBytes(_ count: Int) -> Data {
+        Data(SymmetricKey(size: SymmetricKeySize(bitCount: count * 8)).withUnsafeBytes { Array($0) })
+    }
+
+    /// A first frame that is JSON is an older app (Build 30 or before). Its hello's name, if it is all there.
+    private func detectOldPeer() -> String?? {
+        guard buffer.count >= 5, buffer[buffer.startIndex + 4] == UInt8(ascii: "{") else { return nil }
+        let length = Int(buffer.prefix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
+        guard length > 0, length <= 4_096, buffer.count >= 4 + length else { return .some(nil) }
+        let json = buffer[(buffer.startIndex + 4)..<(buffer.startIndex + 4 + length)]
+        if case .helloPeer(let name, _, _)? = try? JSONDecoder().decode(CompanionWireMessage.self, from: Data(json)) {
+            return .some(String(name.prefix(40)))
+        }
+        if case .hello(let name)? = try? JSONDecoder().decode(CompanionWireMessage.self, from: Data(json)) {
+            return .some(String(name.prefix(40)))
+        }
+        return .some(nil)
+    }
+
+    private func fail(_ reason: String, into items: inout [Item]) {
+        phase = .closed
+        buffer.removeAll()
+        items.append(.event(.closed(reason: reason)))
+    }
+
+    private func sendPlain(_ body: Data) {
+        transport(HiResSecure.frame(body)) { _ in }
+    }
+
+    /// Build 32: `completion` is called exactly once on every path, also when nothing could be sent, so a sender
+    /// waiting for it (the upload's back-pressure) never hangs.
+    private func sealAndSend(_ plaintext: Data, completion: @escaping @Sendable (Error?) -> Void = { _ in }) {
+        guard !failSealingForTests, let sendKey else { return completion(SendProblem.noKey) }
+        let length = UInt32(plaintext.count + 16)
+        var lengthBE = length.bigEndian
+        let header = Data(bytes: &lengthBE, count: 4)
+        guard let box = try? ChaChaPoly.seal(plaintext, using: sendKey, nonce: HiResSecure.nonce(sendCounter),
+                                             authenticating: header) else { return completion(SendProblem.sealFailed) }
+        sendCounter += 1
+        var frame = Data(capacity: 4 + Int(length))
+        frame.append(header)
+        frame.append(box.ciphertext)
+        frame.append(box.tag)
+        transport(frame, completion)
+    }
+
+    private func sendControl(_ control: Control) {
+        guard let json = try? JSONEncoder().encode(control) else { return }
+        var body = Data([Self.controlTag])
+        body.append(json)
+        sealAndSend(body)
+    }
+
+    private func sendIdentity(choice: String) {
+        let label = role == .initiator ? HiResSecure.identityInitiatorLabel : HiResSecure.identityResponderLabel
+        let publicKey = identity.publicKey.rawRepresentation
+        let signed = HiResSecure.identitySignedData(label: label, transcript: transcript, publicKey: publicKey,
+                                                    name: localName, kind: localKind, receiverID: localReceiverID,
+                                                    choice: choice)
+        guard var signature = try? identity.signature(for: signed) else { return }
+        if corruptSignatureForTests, !signature.isEmpty { signature[signature.startIndex] ^= 0x01 }
+        sendControl(.identity(IdentityPayload(publicKey: publicKey, name: localName, kind: localKind,
+                                              receiverID: localReceiverID, choice: choice, signature: signature)))
+    }
+
+    private func handleRecord(_ body: Data, header: Data, into items: inout [Item]) {
+        switch phase {
+        case .awaitingM1:
+            guard let payload = handshakePayload(body, type: 1, length: 32) else {
+                return fail("not a Hi-Res Connect handshake", into: &items)
+            }
+            m1 = body
+            peerCommitment = payload
+            m2 = HiResSecure.handshakeBody(type: 2, payload: ephemeral.publicKey.rawRepresentation + localNonce)
+            phase = .awaitingM3
+            sendPlain(m2)
+        case .awaitingM2:
+            guard let payload = handshakePayload(body, type: 2, length: 64) else {
+                return fail("not a Hi-Res Connect handshake", into: &items)
+            }
+            m2 = body
+            let m3 = HiResSecure.handshakeBody(type: 3, payload: ephemeral.publicKey.rawRepresentation + localNonce)
+            sendPlain(m3)
+            guard deriveKeys(peerEphemeral: payload.prefix(32), m3: m3) else {
+                return fail("bad key", into: &items)
+            }
+            phase = .awaitingVerdict
+            sendIdentity(choice: mode.rawValue)
+        case .awaitingM3:
+            guard let payload = handshakePayload(body, type: 3, length: 64) else {
+                return fail("not a Hi-Res Connect handshake", into: &items)
+            }
+            let peerEphemeral = Data(payload.prefix(32))
+            let peerNonce = Data(payload.suffix(32))
+            // The receiver's key must be the one it committed to before it saw the iPhone's.
+            guard HiResSecure.commitment(ephemeral: peerEphemeral, nonce: peerNonce) == peerCommitment else {
+                return fail("commitment does not match", into: &items)
+            }
+            guard deriveKeys(peerEphemeral: peerEphemeral, m3: body) else { return fail("bad key", into: &items) }
+            phase = .awaitingIdentity
+        default:
+            guard let plain = open(body, header: header) else {
+                return fail("record failed authentication (changed, repeated or out of order)", into: &items)
+            }
+            handleSealed(plain, into: &items)
+        }
+    }
+
+    private func handshakePayload(_ body: Data, type: UInt8, length: Int) -> Data? {
+        let head = HiResSecure.magic + [HiResSecure.version, type]
+        guard body.count == head.count + length, Array(body.prefix(head.count)) == head else { return nil }
+        return Data(body.dropFirst(head.count))
+    }
+
+    private func deriveKeys(peerEphemeral: Data, m3: Data) -> Bool {
+        guard let peerKey = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerEphemeral),
+              let secret = try? ephemeral.sharedSecretFromKeyAgreement(with: peerKey) else { return false }
+        // A key from a small subgroup gives an all-zero secret: refuse it.
+        guard secret.withUnsafeBytes({ $0.contains { $0 != 0 } }) else { return false }
+        transcript = HiResSecure.transcriptHash(m1: m1, m2: m2, m3: m3)
+        let toResponder = HiResSecure.directionKey(secret, transcript: transcript, label: HiResSecure.keyInitiatorLabel)
+        let toInitiator = HiResSecure.directionKey(secret, transcript: transcript, label: HiResSecure.keyResponderLabel)
+        sendKey = role == .initiator ? toResponder : toInitiator
+        receiveKey = role == .initiator ? toInitiator : toResponder
+        // The ephemeral private key is no longer needed.
+        ephemeral = Curve25519.KeyAgreement.PrivateKey()
+        return true
+    }
+
+    private func open(_ body: Data, header: Data) -> Data? {
+        guard let receiveKey, body.count >= 16 else { return nil }
+        guard let box = try? ChaChaPoly.SealedBox(nonce: HiResSecure.nonce(receiveCounter),
+                                                  ciphertext: body.dropLast(16), tag: body.suffix(16)),
+              let plain = try? ChaChaPoly.open(box, using: receiveKey, authenticating: header) else { return nil }
+        receiveCounter += 1
+        return plain
+    }
+
+    private func handleSealed(_ plain: Data, into items: inout [Item]) {
+        if plain.first == Self.controlTag {
+            guard let control = try? JSONDecoder().decode(Control.self, from: plain.dropFirst()) else {
+                return fail("unreadable control message", into: &items)
+            }
+            handleControl(control, into: &items)
+            return
+        }
+        guard phase == .established else { return fail("app message before the link is trusted", into: &items) }
+        guard let frame = CompanionWireMessage.decodeBody(plain) else { return }
+        items.append(.frame(frame))
+    }
+
+    private func handleControl(_ control: Control, into items: inout [Item]) {
+        switch (control, phase) {
+        case (.identity(let payload), .awaitingIdentity):
+            guard let identity = verified(payload), let asked = Mode(rawValue: payload.choice) else {
+                return fail("identity signature not valid", into: &items)
+            }
+            peer = identity
+            phase = .deciding
+            items.append(.event(.peerIdentified(identity, mode: asked)))
+        case (.identity(let payload), .awaitingVerdict):
+            guard let identity = verified(payload), let verdict = Verdict(rawValue: payload.choice) else {
+                return fail("identity signature not valid", into: &items)
+            }
+            if let expectedPeerKey, identity.publicKey != expectedPeerKey {
+                return fail("not the iPhone it claimed to be", into: &items)
+            }
+            peer = identity
+            switch (verdict, mode) {
+            case (.accepted, .reconnect):
+                // Trusted on this side too, or the link is not used.
+                guard isTrusted(identity.publicKey) else { return fail("iPhone not paired here", into: &items) }
+                sendControl(.ready)
+                phase = .established
+                completionReported = true
+                items.append(.event(.established(identity, newlyPaired: false)))
+            case (.pairing, .pair):
+                phase = .pairing
+                let pairing = HiResSecure.pairingCode(transcript: transcript)
+                code = pairing
+                items.append(.event(.pairingCode(pairing, identity)))
+            case (.unknown, _), (.notOpen, _), (.busy, _):
+                items.append(.event(.refused(verdict)))
+                fail("iPhone said \(verdict.rawValue)", into: &items)
+            default:
+                fail("unexpected answer \(verdict.rawValue)", into: &items)
+            }
+        case (.ready, .awaitingReady):
+            guard let peer else { return fail("no peer", into: &items) }
+            phase = .established
+            completionReported = true
+            items.append(.event(.established(peer, newlyPaired: false)))
+        case (.pairConfirm, .pairing):
+            guard !peerConfirmed else { return fail("confirmed twice", into: &items) }
+            peerConfirmed = true
+            if let peer = completeIfBothConfirmed() {
+                items.append(.event(.established(peer, newlyPaired: true)))
+            } else {
+                items.append(.event(.peerConfirmedPairing))
+            }
+        case (.pairDecline, .pairing):
+            items.append(.event(.declined))
+            fail("pairing declined", into: &items)
+        default:
+            fail("message out of order", into: &items)
+        }
+    }
+
+    /// Both confirmed: trusted now (reported once, whichever side confirmed last).
+    private func completeIfBothConfirmed() -> PeerIdentity? {
+        guard localConfirmed, peerConfirmed, !completionReported, let peer else { return nil }
+        completionReported = true
+        phase = .established
+        return peer
+    }
+
+    private func verified(_ payload: IdentityPayload) -> PeerIdentity? {
+        guard payload.name.utf8.count <= 400, (payload.receiverID?.utf8.count ?? 0) <= 200,
+              let key = try? Curve25519.Signing.PublicKey(rawRepresentation: payload.publicKey) else { return nil }
+        // The other role's label: a device can't send back this side's own signed identity.
+        let label = role == .initiator ? HiResSecure.identityResponderLabel : HiResSecure.identityInitiatorLabel
+        let signed = HiResSecure.identitySignedData(label: label, transcript: transcript, publicKey: payload.publicKey,
+                                                    name: payload.name, kind: payload.kind, receiverID: payload.receiverID,
+                                                    choice: payload.choice)
+        guard key.isValidSignature(payload.signature, for: signed) else { return nil }
+        // A device paired with itself would let one key stand for both ends.
+        guard payload.publicKey != identity.publicKey.rawRepresentation else { return nil }
+        return PeerIdentity(publicKey: payload.publicKey, name: String(payload.name.prefix(80)), kind: payload.kind,
+                            receiverID: payload.receiverID)
     }
 }

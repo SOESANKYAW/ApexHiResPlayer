@@ -915,11 +915,13 @@ final class Build27PlaybackChoiceTests: XCTestCase {
     private func keepingSettings(_ body: () -> Void) {
         let s = AppSettings.shared
         let saved = (s.dsdMode, s.dsdPCMRate, s.dsdGainDB, s.dsdUltrasonicFilter, s.upsampleMode, s.upsampleMaxRate,
-                     s.matchSampleRate)
+                     s.matchSampleRate, s.pureSound)
         defer {
             (s.dsdMode, s.dsdPCMRate, s.dsdGainDB, s.dsdUltrasonicFilter, s.upsampleMode, s.upsampleMaxRate,
-             s.matchSampleRate) = saved
+             s.matchSampleRate, s.pureSound) = saved
         }
+        // Pure Sound sets aside upsampling and rate matching, and the app keeps it between runs.
+        s.pureSound = false
         body()
     }
 
@@ -1054,7 +1056,15 @@ final class Build27SettingsResetTests: XCTestCase {
         let key = "lockScreenControlsWhileSending"
         let saved = s.lockScreenControlsWhileSending
         let hadStoredValue = d.object(forKey: key) != nil
+        // The reset below changes every setting (Pure Sound, sample rate, EQ…): put them all back.
+        let savedValues = s.backupValues()
+        let savedProfiles = s.eqProfiles
+        let savedID = s.eqProfileID, savedOverrides = s.transmitterOverrides
         defer {
+            s.apply(backup: savedValues)
+            s.eqProfiles = savedProfiles
+            s.eqProfileID = savedID
+            s.transmitterOverrides = savedOverrides
             s.lockScreenControlsWhileSending = saved
             if !hadStoredValue { d.removeObject(forKey: key) }
         }
@@ -1266,4 +1276,235 @@ final class Build30PureSoundTests: XCTestCase {
         XCTAssertFalse(A.macVolumeChangesSamples(builtIn: true, volume: nil))
         XCTAssertFalse(A.macVolumeChangesSamples(builtIn: false, volume: 0.5))
     }
+}
+
+// MARK: - Build 31
+
+/// Pure Sound switched during the soft level rise: the rise ends at full level, but only after the engine has
+/// the change (the new settings, the pause, the next song), never before it.
+@MainActor
+final class Build31PureSoundRiseTests: XCTestCase {
+    private var player: PlayerController?
+    private var files: [URL] = []
+    private var savedValues: [String: Any] = [:]
+    private var savedProfiles: [EQProfile] = []
+    private var savedProfileID: UUID?
+    private var savedOverrides: [String: Bool] = [:]
+
+    override func setUp() async throws {
+        let s = AppSettings.shared
+        savedValues = s.backupValues()
+        savedProfiles = s.eqProfiles
+        savedProfileID = s.eqProfileID
+        savedOverrides = s.transmitterOverrides
+    }
+
+    override func tearDown() async throws {
+        if let player, player.isPlaying { player.pause() }
+        player = nil
+        let s = AppSettings.shared
+        s.eqProfiles = savedProfiles
+        s.apply(backup: savedValues)
+        s.pureSound = savedValues["pureSound"] as? Bool ?? false
+        s.eqProfileID = savedProfileID
+        s.transmitterOverrides = savedOverrides
+        for f in files { try? FileManager.default.removeItem(at: f) }
+        try await Task.sleep(for: .milliseconds(200))
+    }
+
+    /// A silent 16-bit stereo 44.1 kHz WAV in the library folder.
+    private func song(_ title: String, seconds: Double = 30) throws -> Track {
+        let rate = 44_100, frames = Int(Double(rate) * seconds), block = 4
+        var d = Data()
+        func u16(_ v: Int) { var x = UInt16(v).littleEndian; d.append(Data(bytes: &x, count: 2)) }
+        func u32(_ v: Int) { var x = UInt32(v).littleEndian; d.append(Data(bytes: &x, count: 4)) }
+        d.append(contentsOf: Array("RIFF".utf8)); u32(36 + frames * block)
+        d.append(contentsOf: Array("WAVE".utf8)); d.append(contentsOf: Array("fmt ".utf8)); u32(16)
+        u16(1); u16(2); u32(rate); u32(rate * block); u16(block); u16(16)
+        d.append(contentsOf: Array("data".utf8)); u32(frames * block)
+        d.append(Data(count: frames * block))
+        let rel = "__b31_test__/\(title)_\(UUID().uuidString.prefix(6)).wav"
+        let url = LibraryStore.musicRoot.appendingPathComponent(rel)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try d.write(to: url)
+        files.append(url)
+        return Track(relativePath: rel, fileSize: Int64(d.count), modified: Date(), title: title, artist: "Test",
+                     duration: seconds, sampleRate: Double(rate), bitDepth: 16, channels: 2, formatName: "WAV")
+    }
+
+    private func waitUntil(_ seconds: Double, _ what: String, _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition() {
+            if Date() > deadline { XCTFail("Timed out: \(what)"); throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    /// Plays, switches Pure Sound on (the Equalizer's negative pre-amp goes, so the level rises softly) and
+    /// waits until the rise is half way.
+    private func playAndStartRise(upsample: Bool) async throws -> PlayerController {
+        let s = AppSettings.shared
+        s.pureSound = false
+        s.eqEnabled = true
+        s.eqMode = .graphic
+        s.selectEQPreset(named: "Bass Boost")
+        s.adaptiveLoudness = true
+        s.replayGainMode = .off
+        s.upsampleMode = upsample ? .x4 : .off
+        s.matchSampleRate = !upsample
+        let p = PlayerController(settings: s)
+        player = p
+        p.play([try song("One"), try song("Two")])
+        try await waitUntil(5, "playing") { p.isPlaying }
+        try await Task.sleep(for: .milliseconds(500))
+        p.engineForTests.setCallLogging(true)
+        p.setPureSound(true)
+        XCTAssertTrue(p.isLevelRiseActive, "set up: the level rises softly")
+        try await Task.sleep(for: .milliseconds(upsample ? 1_300 : 700))
+        XCTAssertTrue(p.isLevelRiseActive, "set up: still rising")
+        XCTAssertLessThan(p.engineForTests.currentFadeVolume, 0.999, "set up: below full level")
+        return p
+    }
+
+    /// The engine calls made from now on.
+    private func calls(after count: Int, of p: PlayerController) -> [String] {
+        Array(p.engineForTests.loggedCalls().dropFirst(count))
+    }
+
+    private func assertFullLevelOnlyAfter(_ step: String, in log: [String], file: StaticString = #filePath, line: UInt = #line) {
+        guard let full = log.firstIndex(of: "fade 1.00") else { return XCTFail("never back to full level: \(log)", file: file, line: line) }
+        guard let change = log.firstIndex(of: step) else { return XCTFail("no \(step): \(log)", file: file, line: line) }
+        XCTAssertLessThan(change, full, "\(step) first, then the full level: \(log)", file: file, line: line)
+    }
+
+    func testPureSoundOffMidRiseEndsAfterTheSettingsReachedTheEngine() async throws {
+        let p = try await playAndStartRise(upsample: false)
+        let n = p.engineForTests.loggedCalls().count
+        p.setPureSound(false)
+        let log = calls(after: n, of: p)
+        assertFullLevelOnlyAfter("processing", in: log)
+        XCTAssertFalse(p.isLevelRiseActive, "no rise left running")
+        try await Task.sleep(for: .milliseconds(2_000))
+        XCTAssertEqual(p.engineForTests.currentFadeVolume, 1, accuracy: 0.0001, "the sound is not left too quiet")
+    }
+
+    func testPureSoundOffMidRiseWithARestartEndsAfterTheRestart() async throws {
+        let p = try await playAndStartRise(upsample: true)
+        let n = p.engineForTests.loggedCalls().count
+        p.setPureSound(false)
+        XCTAssertTrue(p.isLevelRiseActive, "held until the song restarts")
+        try await waitUntil(5, "restarted at full level") { !p.isLevelRiseActive }
+        let log = calls(after: n, of: p)
+        assertFullLevelOnlyAfter("start", in: log)
+        XCTAssertEqual(p.engineForTests.currentFadeVolume, 1, accuracy: 0.0001)
+    }
+
+    func testPauseMidRisePausesFirstThenFullLevel() async throws {
+        let p = try await playAndStartRise(upsample: false)
+        let n = p.engineForTests.loggedCalls().count
+        p.pause()
+        assertFullLevelOnlyAfter("pause", in: calls(after: n, of: p))
+        XCTAssertFalse(p.isLevelRiseActive)
+        try await Task.sleep(for: .milliseconds(2_000))
+        XCTAssertEqual(p.engineForTests.currentFadeVolume, 1, accuracy: 0.0001, "a resume is not too quiet")
+    }
+
+    func testNextSongMidRiseStartsAtItsOwnFullLevel() async throws {
+        let p = try await playAndStartRise(upsample: false)
+        let n = p.engineForTests.loggedCalls().count
+        p.next()
+        assertFullLevelOnlyAfter("start", in: calls(after: n, of: p))
+        XCTAssertFalse(p.isLevelRiseActive)
+        try await waitUntil(5, "Two plays") { p.current?.track.title == "Two" && p.isPlaying }
+        try await Task.sleep(for: .milliseconds(2_000))
+        XCTAssertEqual(p.engineForTests.currentFadeVolume, 1, accuracy: 0.0001, "no old rise touches the new song")
+    }
+}
+
+/// Wi-Fi Transfer: after 3 wrong codes in a row each answer waits at least 2 s, without sleeping on the
+/// server's queue; the right code still works, and 10 wrong codes still make a new one.
+final class Build31WiFiCodeTests: XCTestCase {
+    func testGateSpacingAndNewCode() {
+        var g = WiFiCodeGate()
+        let t: UInt64 = 1_000_000_000_000
+        for _ in 0..<3 {
+            XCTAssertEqual(g.schedule(nowNanos: t), t, "the first 3 are answered at once")
+            XCTAssertFalse(g.record(right: false, wasScheduled: false))
+        }
+        let a = g.schedule(nowNanos: t)!
+        XCTAssertEqual(a, t + WiFiCodeGate.delayNanos)
+        let b = g.schedule(nowNanos: t)!
+        XCTAssertEqual(b, a + WiFiCodeGate.delayNanos, "one at a time, 2 s apart")
+        _ = g.schedule(nowNanos: t)
+        _ = g.schedule(nowNanos: t)
+        XCTAssertNil(g.schedule(nowNanos: t), "too many waiting")
+        for _ in 0..<4 { XCTAssertFalse(g.record(right: false, wasScheduled: true)) }
+        XCTAssertEqual(g.waiting, 0)
+        // 3 + 4 = 7 wrong; the 10th makes a new code.
+        _ = g.record(right: false, wasScheduled: false)
+        _ = g.record(right: false, wasScheduled: false)
+        XCTAssertTrue(g.record(right: false, wasScheduled: false), "new code after 10 wrong")
+        XCTAssertEqual(g.wrongInARow, 10, "the slow answers go on with the new code")
+        XCTAssertGreaterThan(g.schedule(nowNanos: t + 100 * WiFiCodeGate.delayNanos)!, t + 100 * WiFiCodeGate.delayNanos)
+        XCTAssertFalse(g.record(right: true, wasScheduled: true))
+        XCTAssertEqual(g.wrongInARow, 0)
+        XCTAssertEqual(g.schedule(nowNanos: t), t, "the right code makes it quick again")
+    }
+
+    private func check(_ server: WiFiTransferServer, _ code: String?) -> (Bool?, Double) {
+        let done = expectation(description: "answer")
+        let began = Date()
+        let box = AnswerBox()
+        server.checkCodeForTests(code) { answer in
+            box.set(answer)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 10)
+        return (box.value, Date().timeIntervalSince(began))
+    }
+
+    func testServerWaitsAfterThreeWrongCodesWithoutBlockingItsQueue() {
+        let server = WiFiTransferServer()
+        server.setCodeForTests("1234")
+        for _ in 0..<3 {
+            let (right, seconds) = check(server, "0000")
+            XCTAssertEqual(right, false)
+            XCTAssertLessThan(seconds, 0.5)
+        }
+        // The 4th is answered after 2 s; meanwhile the queue still answers other work at once.
+        let done = expectation(description: "4th")
+        let began = Date()
+        let box = AnswerBox()
+        server.checkCodeForTests("0000") { box.set($0); done.fulfill() }
+        Thread.sleep(forTimeInterval: 0.2)
+        let queueFree = Date()
+        XCTAssertEqual(server.activeCodeForTests, "1234")
+        XCTAssertLessThan(Date().timeIntervalSince(queueFree), 0.2, "no sleeping on the server's queue")
+        wait(for: [done], timeout: 5)
+        XCTAssertEqual(box.value, false)
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(began), 1.95)
+
+        let (right, seconds) = check(server, "1234")
+        XCTAssertEqual(right, true, "the right code still works")
+        XCTAssertGreaterThanOrEqual(seconds, 1.95, "slowly too")
+        let (_, after) = check(server, "0000")
+        XCTAssertLessThan(after, 0.5, "quick again after the right code")
+    }
+
+    func testTenWrongCodesMakeANewCodeThatWorks() {
+        let server = WiFiTransferServer()
+        server.setCodeForTests("1234")
+        for _ in 0..<10 { XCTAssertEqual(check(server, "0000").0, false) }
+        let fresh = server.activeCodeForTests
+        XCTAssertEqual(fresh.count, 4)
+        if fresh != "1234" { XCTAssertEqual(check(server, "1234").0, false, "the old code is gone") }
+        XCTAssertEqual(check(server, fresh).0, true)
+    }
+}
+
+private final class AnswerBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Bool??
+    var value: Bool? { lock.withLock { stored ?? nil } }
+    func set(_ v: Bool?) { lock.withLock { stored = .some(v) } }
 }

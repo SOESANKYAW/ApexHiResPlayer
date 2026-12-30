@@ -5,7 +5,8 @@ import Observation
 /// Wi-Fi Transfer: a small web server inside the app, so a Mac or PC on the same Wi-Fi can drop music
 /// into the library from a browser. It runs only while the Wi-Fi Transfer screen is open.
 ///
-/// - Every request except the page itself needs the 4-digit code shown on the iPhone. After 10 wrong codes
+/// - Every request except the page itself needs the 4-digit code shown on the iPhone. After 3 wrong codes in a
+///   row each answer waits at least 2 s (one at a time, without blocking the server), and after 10 wrong codes
 ///   a new code is made, so it can't be guessed by trying them all.
 /// - Each file is written straight to disk as it arrives (a 2 GB DSD file never sits in memory), first to a
 ///   temporary file, then moved into place when complete, so a broken upload never leaves half a song.
@@ -35,7 +36,7 @@ final class WiFiTransferServer {
     @ObservationIgnored private let queue = DispatchQueue(label: "wifi.transfer", qos: .userInitiated)
     /// Read and written on `queue` only.
     @ObservationIgnored private var activeCode = ""
-    @ObservationIgnored private var wrongCodes = 0
+    @ObservationIgnored private var gate = WiFiCodeGate()
     @ObservationIgnored private var connections: [ObjectIdentifier: TransferConnection] = [:]
 
     static let preferredPort: UInt16 = 8080
@@ -54,7 +55,7 @@ final class WiFiTransferServer {
         let code = self.code
         queue.sync {
             activeCode = code
-            wrongCodes = 0
+            gate = WiFiCodeGate()
         }
         queue.async { WiFiTransferServer.cleanUpStaleTemps() }
         listen(ip: ip, port: NWEndpoint.Port(rawValue: WiFiTransferServer.preferredPort) ?? .any)
@@ -119,21 +120,41 @@ final class WiFiTransferServer {
         connections.removeValue(forKey: ObjectIdentifier(connection))
     }
 
-    /// True for the right code. Wrong ones are counted, and the 10th makes a new code.
-    fileprivate func checkCode(_ given: String?) -> Bool {
-        if let given, given == activeCode, !activeCode.isEmpty {
-            wrongCodes = 0
-            return true
+    /// Answers on `queue` whether the code is right: at once, or after 3 wrong codes in a row at the earliest
+    /// 2 s later (scheduled, never sleeping on the queue). The 10th wrong code makes a new code.
+    /// `nil`: too many checks are already waiting; the code was not looked at.
+    fileprivate func checkCode(_ given: String?, then answer: @escaping (Bool?) -> Void) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard let at = gate.schedule(nowNanos: now) else {
+            answer(nil)
+            return
         }
-        wrongCodes += 1
-        if wrongCodes >= 10 {
-            let fresh = WiFiTransferServer.newCode()
-            activeCode = fresh
-            wrongCodes = 0
-            DispatchQueue.main.async { self.code = fresh }
+        let evaluate = { [self] in
+            let right = given != nil && given == activeCode && !activeCode.isEmpty
+            if gate.record(right: right, wasScheduled: at > now) {
+                let fresh = WiFiTransferServer.newCode()
+                activeCode = fresh
+                DispatchQueue.main.async { self.code = fresh }
+            }
+            answer(right)
         }
-        return false
+        if at > now {
+            queue.asyncAfter(deadline: DispatchTime(uptimeNanoseconds: at), execute: evaluate)
+        } else {
+            evaluate()
+        }
     }
+
+    /// Tests: checks a code the way a browser request does, answered on the server's queue.
+    func checkCodeForTests(_ given: String?, then answer: @escaping @Sendable (Bool?) -> Void) {
+        queue.async { self.checkCode(given) { answer($0) } }
+    }
+
+    /// Tests: the code the server checks against.
+    var activeCodeForTests: String { queue.sync { activeCode } }
+
+    /// Tests: a known code and a fresh count, without starting the server.
+    func setCodeForTests(_ value: String) { queue.sync { activeCode = value; gate = WiFiCodeGate() } }
 
     fileprivate func uploadStarted(_ path: String) {
         DispatchQueue.main.async {
@@ -240,6 +261,49 @@ final class WiFiTransferServer {
 /// Only touched on the main thread and on its own serial queue, as marked above.
 extension WiFiTransferServer: @unchecked Sendable {}
 
+/// When a Wi-Fi Transfer code may be checked. The first 3 wrong codes in a row are answered at once; after that
+/// each check waits at least 2 s and they go one by one, 2 s apart, so a script can't try codes faster by asking
+/// many at once. A right code ends the wait. A new code comes after 10 wrong ones (the wait stays until a right
+/// one, so the new code is no easier to guess).
+struct WiFiCodeGate: Equatable, Sendable {
+    static let freeWrongTries = 3
+    static let delayNanos: UInt64 = 2_000_000_000
+    static let newCodeAfterWrong = 10
+    /// More checks than this already waiting: the next is refused without looking at its code.
+    static let maxWaiting = 4
+
+    private(set) var wrongInARow = 0
+    private(set) var wrongForThisCode = 0
+    private(set) var waiting = 0
+    private var nextSlot: UInt64 = 0
+
+    /// When to look at the code (now, or later); nil = refused, too many waiting.
+    mutating func schedule(nowNanos now: UInt64) -> UInt64? {
+        guard wrongInARow >= Self.freeWrongTries else { return now }
+        guard waiting < Self.maxWaiting else { return nil }
+        let at = max(now + Self.delayNanos, nextSlot)
+        nextSlot = at + Self.delayNanos
+        waiting += 1
+        return at
+    }
+
+    /// Counts the answer. True when a new code must be made.
+    mutating func record(right: Bool, wasScheduled: Bool) -> Bool {
+        if wasScheduled { waiting = max(0, waiting - 1) }
+        guard !right else {
+            wrongInARow = 0
+            wrongForThisCode = 0
+            nextSlot = 0
+            return false
+        }
+        wrongInARow += 1
+        wrongForThisCode += 1
+        guard wrongForThisCode >= Self.newCodeAfterWrong else { return false }
+        wrongForThisCode = 0
+        return true
+    }
+}
+
 // MARK: - One browser connection
 
 /// Reads one HTTP request, answers it and closes. Uploads are streamed to a temporary file.
@@ -253,6 +317,10 @@ private final class TransferConnection {
     private var routed = false
     /// An HTTP response is currently being sent; receive() must not cancel the socket on client half-close.
     private var responding = false
+    /// The code is being checked (it can take 2 s): reading waits, and bytes that already came are held.
+    private var awaitingCode = false
+    private var receivePaused = false
+    private var heldBody = Data()
 
     // Upload in progress
     private var path = ""
@@ -290,7 +358,10 @@ private final class TransferConnection {
             guard let self, !self.closed, !self.responding else { return }
             if let data, !data.isEmpty { self.handle(data) }
             if self.closed || self.responding { return }
-            if error != nil || isComplete {
+            if self.awaitingCode, error == nil {
+                // Answered once the code is checked; a browser that already finished sending still gets it.
+                self.receivePaused = !isComplete
+            } else if error != nil || isComplete {
                 self.close()
             } else {
                 self.receive()
@@ -301,6 +372,10 @@ private final class TransferConnection {
     private func handle(_ data: Data) {
         if file != nil {
             writeBody(data)
+            return
+        }
+        if awaitingCode {
+            heldBody.append(data)
             return
         }
         guard !routed else { return }
@@ -334,23 +409,41 @@ private final class TransferConnection {
         case ("GET", "/"), ("GET", "/index.html"):
             respond(200, type: "text/html; charset=utf-8", body: Data(WiFiTransferPage.html.utf8))
         case ("GET", "/check"):
-            if server.checkCode(headers["x-code"]) {
-                respond(200, text: "ok")
-            } else {
-                respond(403, text: "Wrong code")
-            }
+            withCode(headers) { [self] in respond(200, text: "ok") }
         case ("POST", "/done"):
-            guard server.checkCode(headers["x-code"]) else { respond(403, text: "Wrong code"); return }
-            server.batchFinished()
-            respond(200, text: "ok")
+            withCode(headers) { [self] in
+                server.batchFinished()
+                respond(200, text: "ok")
+            }
         case ("POST", "/prepare"):
-            guard server.checkCode(headers["x-code"]) else { respond(403, text: "Wrong code"); return }
-            prepare(headers: headers)
+            withCode(headers) { [self] in prepare(headers: headers) }
         case ("POST", "/upload"):
-            guard server.checkCode(headers["x-code"]) else { respond(403, text: "Wrong code"); return }
-            startUpload(headers: headers, body: body)
+            withCode(headers) { [self] in startUpload(headers: headers, body: body + heldBody) }
         default:
             respond(404, text: "Not found")
+        }
+    }
+
+    /// Runs `action` once the code is checked (maybe 2 s later). Meanwhile nothing more is read from the browser,
+    /// so an upload's bytes wait in the network instead of in memory; what already came is kept for the file.
+    private func withCode(_ headers: [String: String], _ action: @escaping () -> Void) {
+        awaitingCode = true
+        server.checkCode(headers["x-code"]) { [weak self] right in
+            guard let self, !self.closed else { return }
+            self.awaitingCode = false
+            switch right {
+            case true?:
+                action()
+                self.heldBody = Data()
+                if self.receivePaused, !self.responding, !self.closed {
+                    self.receivePaused = false
+                    self.receive()
+                }
+            case false?:
+                self.respond(403, text: "Wrong code")
+            case nil:
+                self.respond(429, text: "Too many tries. Wait a few seconds, then type the code again.")
+            }
         }
     }
 
@@ -514,7 +607,8 @@ private final class TransferConnection {
         guard !responding, !closed else { return }
         responding = true
         let reasons = [200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 411: "Length Required",
-                       415: "Unsupported Media Type", 431: "Request Header Fields Too Large", 500: "Internal Server Error",
+                       415: "Unsupported Media Type", 429: "Too Many Requests", 431: "Request Header Fields Too Large",
+                       500: "Internal Server Error",
                        507: "Insufficient Storage"]
         var head = "HTTP/1.1 \(status) \(reasons[status] ?? "OK")\r\n"
         head += "Content-Type: \(type)\r\nContent-Length: \(body.count)\r\n"
